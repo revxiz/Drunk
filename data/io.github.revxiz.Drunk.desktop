@@ -1,0 +1,17 @@
+[Desktop Entry]
+Type=Application
+Name=Drunk
+GenericName=Roblox launcher
+Comment=Run the Roblox Android app on Linux
+Exec=@BIN@ %u
+MimeType=x-scheme-handler/roblox-player;x-scheme-handler/roblox;
+Icon=io.github.revxiz.Drunk
+Terminal=false
+Categories=Game;
+Keywords=roblox;game;android;
+StartupWMClass=io.github.revxiz.Drunk
+Actions=play;
+
+[Desktop Action play]
+Name=Play
+Exec=@BIN@ --play

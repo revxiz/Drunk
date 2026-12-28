@@ -1,0 +1,1398 @@
+diff --git a/src/api-impl-jni/net/android_net_ConnectivityManager.c b/src/api-impl-jni/net/android_net_ConnectivityManager.c
+index 08df4d67..e0c05610 100644
+--- a/src/api-impl-jni/net/android_net_ConnectivityManager.c
++++ b/src/api-impl-jni/net/android_net_ConnectivityManager.c
+@@ -5,7 +5,7 @@
+ 
+ #include "../generated_headers/android_net_ConnectivityManager.h"
+ 
+-JNIEXPORT jboolean JNICALL Java_android_net_ConnectivityManager_isActiveNetworkMetered(JNIEnv *env, jobject this)
++JNIEXPORT jboolean JNICALL Java_android_net_ConnectivityManager_nativeIsNetworkMetered(JNIEnv *env, jobject this)
+ {
+ 	return g_network_monitor_get_network_metered(g_network_monitor_get_default());
+ }
+@@ -15,21 +15,25 @@ JNIEXPORT jboolean JNICALL Java_android_net_ConnectivityManager_nativeGetNetwork
+ 	return g_network_monitor_get_network_available(g_network_monitor_get_default());
+ }
+ 
+-static void on_network_changed(GNetworkMonitor *self, gboolean network_available, jobject callback)
++JNIEXPORT jboolean JNICALL Java_android_net_ConnectivityManager_nativeIsNetworkValidated(JNIEnv *env, jobject this)
++{
++	return g_network_monitor_get_connectivity(g_network_monitor_get_default()) == G_NETWORK_CONNECTIVITY_FULL;
++}
++
++static jclass connectivity_manager_class;
++static jmethodID on_host_network_changed;
++
++static void on_network_changed(GNetworkMonitor *monitor, gboolean network_available, gpointer user_data)
+ {
+ 	JNIEnv *env = get_jni_env();
+-	jmethodID method;
+-	if (network_available) {
+-		method = _METHOD(_CLASS(callback), "onAvailable", "(Landroid/net/Network;)V");
+-	} else {
+-		method = _METHOD(_CLASS(callback), "onLost", "(Landroid/net/Network;)V");
+-	}
+-	(*env)->CallVoidMethod(env, callback, method, NULL);
++	(*env)->CallStaticVoidMethod(env, connectivity_manager_class, on_host_network_changed, (jboolean)network_available);
+ 	if ((*env)->ExceptionCheck(env))
+-		(*env)->ExceptionDescribe(env);
++		atl_report_exception(env);
+ }
+ 
+-JNIEXPORT void JNICALL Java_android_net_ConnectivityManager_registerNetworkCallback(JNIEnv *env, jobject this, jobject request, jobject callback)
++JNIEXPORT void JNICALL Java_android_net_ConnectivityManager_nativeWatchNetworkChanges(JNIEnv *env, jobject this)
+ {
+-	g_signal_connect(g_network_monitor_get_default(), "network-changed", G_CALLBACK(on_network_changed), _REF(callback));
++	connectivity_manager_class = _REF(_CLASS(this));
++	on_host_network_changed = _STATIC_METHOD(connectivity_manager_class, "onHostNetworkChanged", "(Z)V");
++	g_signal_connect(g_network_monitor_get_default(), "network-changed", G_CALLBACK(on_network_changed), NULL);
+ }
+diff --git a/src/api-impl/android/net/ConnectivityManager.java b/src/api-impl/android/net/ConnectivityManager.java
+index 405707ae..9ae714e8 100644
+--- a/src/api-impl/android/net/ConnectivityManager.java
++++ b/src/api-impl/android/net/ConnectivityManager.java
+@@ -1,65 +1,304 @@
+ package android.net;
+ 
+ import android.os.Handler;
+-
+-class ProxyInfo {}
++import android.os.Looper;
++import java.util.ArrayList;
++import java.util.List;
+ 
+ public class ConnectivityManager {
++	public static final String CONNECTIVITY_ACTION = "android.net.conn.CONNECTIVITY_CHANGE";
++	public static final String ACTION_RESTRICT_BACKGROUND_CHANGED = "android.net.conn.RESTRICT_BACKGROUND_CHANGED";
++	public static final String EXTRA_NETWORK_INFO = "networkInfo";
++	public static final String EXTRA_NO_CONNECTIVITY = "noConnectivity";
++
++	public static final int TYPE_NONE = -1;
++	public static final int TYPE_MOBILE = 0;
++	public static final int TYPE_WIFI = 1;
++	public static final int TYPE_ETHERNET = 9;
++	public static final int TYPE_VPN = 17;
++	public static final int DEFAULT_NETWORK_PREFERENCE = TYPE_WIFI;
++
++	public static final int RESTRICT_BACKGROUND_STATUS_DISABLED = 1;
++	public static final int RESTRICT_BACKGROUND_STATUS_WHITELISTED = 2;
++	public static final int RESTRICT_BACKGROUND_STATUS_ENABLED = 3;
++
++	public static final int MULTIPATH_PREFERENCE_HANDOVER = 1 << 0;
++	public static final int MULTIPATH_PREFERENCE_RELIABILITY = 1 << 1;
++	public static final int MULTIPATH_PREFERENCE_PERFORMANCE = 1 << 2;
++
++	public static class NetworkCallback {
++		public static final int FLAG_NONE = 0;
++		public static final int FLAG_INCLUDE_LOCATION_INFO = 1;
++
++		public NetworkCallback() {}
++
++		public NetworkCallback(int flags) {}
++
++		public void onPreCheck(Network network) {}
+ 
+-	public class NetworkCallback {
+ 		public void onAvailable(Network network) {}
++
++		public void onLosing(Network network, int maxMsToLive) {}
++
+ 		public void onLost(Network network) {}
++
++		public void onUnavailable() {}
++
++		public void onCapabilitiesChanged(Network network, NetworkCapabilities networkCapabilities) {}
++
++		public void onLinkPropertiesChanged(Network network, LinkProperties linkProperties) {}
++
++		public void onBlockedStatusChanged(Network network, boolean blocked) {}
+ 	}
+ 
+-	public NetworkInfo getNetworkInfo(int networkType) {
+-		return new NetworkInfo(nativeGetNetworkAvailable());
++	public interface OnNetworkActiveListener {
++		void onNetworkActive();
+ 	}
+ 
+-	public NetworkInfo getActiveNetworkInfo() {
+-		return new NetworkInfo(nativeGetNetworkAvailable());
++	private static final class Registration {
++		final NetworkCallback callback;
++		final NetworkRequest request; // null for the default network
++		final Handler handler;
++		boolean announced;
++
++		Registration(NetworkCallback callback, NetworkRequest request, Handler handler) {
++			this.callback = callback;
++			this.request = request;
++			this.handler = handler;
++		}
+ 	}
+ 
+-	public native void registerNetworkCallback(NetworkRequest request, NetworkCallback callback);
++	private static final List<Registration> registrations = new ArrayList<>();
++	private static boolean watching;
+ 
+-	public void unregisterNetworkCallback(NetworkCallback callback) {}
++	private static Network boundNetwork;
+ 
+-	public native boolean isActiveNetworkMetered();
++	public NetworkInfo getNetworkInfo(int networkType) {
++		NetworkInfo info = getActiveNetworkInfo();
++		return info != null && info.getType() == networkType ? info : null;
++	}
+ 
+-	protected native boolean nativeGetNetworkAvailable();
++	public NetworkInfo getNetworkInfo(Network network) {
++		return Network.DEFAULT.equals(network) ? getActiveNetworkInfo() : null;
++	}
++
++	public NetworkInfo getActiveNetworkInfo() {
++		if (!nativeGetNetworkAvailable())
++			return null;
++		HostNetwork host = HostNetwork.current();
++		return new NetworkInfo(true, host != null && !host.wireless ? TYPE_ETHERNET : TYPE_WIFI);
++	}
+ 
+ 	public NetworkInfo[] getAllNetworkInfo() {
+-		return new NetworkInfo[] {getActiveNetworkInfo()};
++		NetworkInfo info = getActiveNetworkInfo();
++		return info != null ? new NetworkInfo[] {info} : new NetworkInfo[0];
+ 	}
+ 
+ 	public Network getActiveNetwork() {
+-		return new Network();
++		return nativeGetNetworkAvailable() ? Network.DEFAULT : null;
+ 	}
+ 
+ 	public Network[] getAllNetworks() {
+-		return new Network[] {getActiveNetwork()};
++		Network network = getActiveNetwork();
++		return network != null ? new Network[] {network} : new Network[0];
++	}
++
++	public boolean isActiveNetworkMetered() {
++		return nativeIsNetworkMetered();
++	}
++
++	public int getRestrictBackgroundStatus() {
++		return RESTRICT_BACKGROUND_STATUS_DISABLED;
++	}
++
++	public boolean isDefaultNetworkActive() {
++		return getActiveNetwork() != null;
++	}
++
++	public void addDefaultNetworkActiveListener(OnNetworkActiveListener listener) {}
++
++	public void removeDefaultNetworkActiveListener(OnNetworkActiveListener listener) {}
++
++	public int getMultipathPreference(Network network) {
++		return 0;
++	}
++
++	public boolean bindProcessToNetwork(Network network) {
++		boundNetwork = network;
++		return true;
++	}
++
++	public Network getBoundNetworkForProcess() {
++		return boundNetwork;
++	}
++
++	public static boolean setProcessDefaultNetwork(Network network) {
++		boundNetwork = network;
++		return true;
++	}
++
++	public static Network getProcessDefaultNetwork() {
++		return boundNetwork;
++	}
++
++	public void reportNetworkConnectivity(Network network, boolean hasConnectivity) {}
++
++	public void reportBadNetwork(Network network) {}
++
++	public boolean requestBandwidthUpdate(Network network) {
++		return false;
+ 	}
+ 
+ 	public NetworkCapabilities getNetworkCapabilities(Network network) {
+-		// as in getActiveNetworkInfo, a null network means there is none to report on
+-		if (network == null || !nativeGetNetworkAvailable())
++		if (!Network.DEFAULT.equals(network) || !nativeGetNetworkAvailable())
++			return null;
++		return currentCapabilities();
++	}
++
++	public LinkProperties getLinkProperties(Network network) {
++		if (!Network.DEFAULT.equals(network) || !nativeGetNetworkAvailable())
+ 			return null;
++		HostNetwork host = HostNetwork.current();
++		return host != null ? LinkProperties.fromHost(host) : null;
++	}
++
++	public ProxyInfo getDefaultProxy() {
++		return null;
++	}
+ 
++	private NetworkCapabilities currentCapabilities() {
++		HostNetwork host = HostNetwork.current();
+ 		NetworkCapabilities capabilities = new NetworkCapabilities();
+ 		capabilities.addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET);
+-
++		capabilities.addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_ROAMING);
++		capabilities.addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_CONGESTED);
++		capabilities.addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_SUSPENDED);
++		capabilities.addCapability(NetworkCapabilities.NET_CAPABILITY_FOREGROUND);
+ 		if (!isActiveNetworkMetered())
+ 			capabilities.addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED);
++		if (nativeIsNetworkValidated())
++			capabilities.addCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED);
++		capabilities.addTransportType(host != null && !host.wireless ? NetworkCapabilities.TRANSPORT_ETHERNET : NetworkCapabilities.TRANSPORT_WIFI);
++		if (host != null) {
++			capabilities.setLinkDownstreamBandwidthKbps(host.linkSpeedKbps);
++			capabilities.setLinkUpstreamBandwidthKbps(host.linkSpeedKbps);
++		}
++		return capabilities;
++	}
+ 
+-		capabilities.addTransportType(NetworkCapabilities.TRANSPORT_WIFI);
++	public void registerDefaultNetworkCallback(NetworkCallback callback) {
++		register(callback, null, null);
++	}
+ 
+-		return capabilities;
++	public void registerDefaultNetworkCallback(NetworkCallback callback, Handler handler) {
++		register(callback, null, handler);
++	}
++
++	public void registerNetworkCallback(NetworkRequest request, NetworkCallback callback) {
++		register(callback, request, null);
+ 	}
+ 
+-	public void registerDefaultNetworkCallback(NetworkCallback cb, Handler hdl) {}
++	public void registerNetworkCallback(NetworkRequest request, NetworkCallback callback, Handler handler) {
++		register(callback, request, handler);
++	}
++
++	public void requestNetwork(NetworkRequest request, NetworkCallback callback) {
++		register(callback, request, null);
++	}
++
++	public void requestNetwork(NetworkRequest request, NetworkCallback callback, Handler handler) {
++		register(callback, request, handler);
++	}
++
++	public void requestNetwork(NetworkRequest request, NetworkCallback callback, int timeoutMs) {
++		register(callback, request, null);
++	}
++
++	public void requestNetwork(NetworkRequest request, NetworkCallback callback, Handler handler, int timeoutMs) {
++		register(callback, request, handler);
++	}
++
++	public void unregisterNetworkCallback(NetworkCallback callback) {
++		synchronized (registrations) {
++			for (int i = registrations.size() - 1; i >= 0; i--) {
++				if (registrations.get(i).callback == callback) {
++					registrations.remove(i);
++					return;
++				}
++			}
++		}
++		throw new IllegalArgumentException("NetworkCallback was not registered");
++	}
++
++	private void register(NetworkCallback callback, NetworkRequest request, Handler handler) {
++		if (callback == null)
++			throw new IllegalArgumentException("null NetworkCallback");
++		Registration registration = new Registration(callback, request, handler != null ? handler : new Handler(Looper.getMainLooper()));
++		synchronized (registrations) {
++			for (Registration r : registrations) {
++				if (r.callback == callback)
++					throw new IllegalArgumentException("NetworkCallback was already registered");
++			}
++			registrations.add(registration);
++			if (!watching) {
++				watching = true;
++				nativeWatchNetworkChanges();
++			}
++		}
++		// Android tells a new callback about the current network right away
++		if (nativeGetNetworkAvailable())
++			deliver(registration, true);
++	}
++
++	/* called on the main thread when the host's network changes */
++	private static void onHostNetworkChanged(boolean available) {
++		HostNetwork.invalidate();
++		List<Registration> current;
++		synchronized (registrations) {
++			current = new ArrayList<>(registrations);
++		}
++		for (Registration registration : current)
++			deliver(registration, available);
++	}
++
++	private static void deliver(final Registration registration, final boolean available) {
++		final ConnectivityManager manager = new ConnectivityManager();
++		registration.handler.post(new Runnable() {
++			@Override
++			public void run() {
++				synchronized (registrations) {
++					if (!registrations.contains(registration))
++						return;
++				}
++				Network network = Network.DEFAULT;
++				if (!available) {
++					if (registration.announced) {
++						registration.announced = false;
++						registration.callback.onLost(network);
++					}
++					return;
++				}
++				NetworkCapabilities capabilities = manager.currentCapabilities();
++				if (registration.request != null && !registration.request.canBeSatisfiedBy(capabilities))
++					return;
++				if (!registration.announced) {
++					registration.announced = true;
++					registration.callback.onAvailable(network);
++				}
++				registration.callback.onCapabilitiesChanged(network, capabilities);
++				LinkProperties linkProperties = manager.getLinkProperties(network);
++				if (linkProperties != null)
++					registration.callback.onLinkPropertiesChanged(network, linkProperties);
++				registration.callback.onBlockedStatusChanged(network, false);
++			}
++		});
++	}
++
++	protected native boolean nativeGetNetworkAvailable();
+ 
+-	public void registerDefaultNetworkCallback(NetworkCallback cb) {}
++	private native boolean nativeIsNetworkMetered();
+ 
+-	public ProxyInfo getDefaultProxy() { return null; }
++	private native boolean nativeIsNetworkValidated();
+ 
+-	public LinkProperties getLinkProperties(Network network) { return null; }
++	private native void nativeWatchNetworkChanges();
+ }
+diff --git a/src/api-impl/android/net/HostNetwork.java b/src/api-impl/android/net/HostNetwork.java
+new file mode 100644
+index 00000000..1f6df011
+--- /dev/null
++++ b/src/api-impl/android/net/HostNetwork.java
+@@ -0,0 +1,147 @@
++package android.net;
++
++import java.io.BufferedReader;
++import java.io.File;
++import java.io.FileReader;
++import java.io.IOException;
++import java.net.InetAddress;
++import java.net.InterfaceAddress;
++import java.net.NetworkInterface;
++import java.net.SocketException;
++import java.util.ArrayList;
++import java.util.List;
++
++/* The host's default network, read from the kernel the way Android's ConnectivityService would
++ * describe it: the interface that carries the default route, its addresses, DNS servers and link. */
++final class HostNetwork {
++	final String interfaceName;
++	final boolean wireless;
++	final int mtu;
++	final int linkSpeedKbps;
++	final List<LinkAddress> linkAddresses;
++	final List<InetAddress> dnsServers;
++	final String domains;
++
++	private static HostNetwork cached;
++	private static long cachedAt;
++	private static final long CACHE_MS = 1000;
++
++	private HostNetwork(String interfaceName) {
++		this.interfaceName = interfaceName;
++		File sys = new File("/sys/class/net/" + interfaceName);
++		wireless = new File(sys, "wireless").exists() || new File(sys, "phy80211").exists();
++		int speedMbps = readInt(new File(sys, "speed"), -1);
++		linkSpeedKbps = speedMbps > 0 ? speedMbps * 1000 : (wireless ? 300_000 : 1_000_000);
++		int linkMtu = readInt(new File(sys, "mtu"), 1500);
++		mtu = linkMtu > 0 ? linkMtu : 1500;
++
++		linkAddresses = new ArrayList<>();
++		try {
++			NetworkInterface iface = NetworkInterface.getByName(interfaceName);
++			if (iface != null) {
++				for (InterfaceAddress address : iface.getInterfaceAddresses()) {
++					if (address.getAddress() != null)
++						linkAddresses.add(new LinkAddress(address.getAddress(), address.getNetworkPrefixLength()));
++				}
++			}
++		} catch (SocketException e) {
++		}
++
++		dnsServers = new ArrayList<>();
++		StringBuilder search = new StringBuilder();
++		for (String line : readLines(new File("/etc/resolv.conf"))) {
++			String[] parts = line.trim().split("\\s+");
++			if (parts.length < 2)
++				continue;
++			if (parts[0].equals("nameserver")) {
++				try {
++					dnsServers.add(InetAddress.getByName(parts[1]));
++				} catch (IOException e) {
++				}
++			} else if (parts[0].equals("search") || parts[0].equals("domain")) {
++				for (int i = 1; i < parts.length; i++) {
++					if (search.length() > 0)
++						search.append(' ');
++					search.append(parts[i]);
++				}
++			}
++		}
++		domains = search.length() > 0 ? search.toString() : null;
++	}
++
++	/* null when nothing carries a default route */
++	static synchronized HostNetwork current() {
++		long now = System.nanoTime() / 1_000_000;
++		if (cached != null && now - cachedAt < CACHE_MS)
++			return cached;
++		String name = defaultRouteInterface();
++		cached = name != null ? new HostNetwork(name) : null;
++		cachedAt = now;
++		return cached;
++	}
++
++	static synchronized void invalidate() {
++		cached = null;
++	}
++
++	private static String defaultRouteInterface() {
++		// /proc/net/route: Iface Destination Gateway Flags RefCnt Use Metric Mask ...
++		String best = null;
++		long bestMetric = Long.MAX_VALUE;
++		for (String line : readLines(new File("/proc/net/route"))) {
++			String[] f = line.trim().split("\\s+");
++			if (f.length < 8 || !f[1].equals("00000000") || !f[7].equals("00000000"))
++				continue;
++			try {
++				int flags = Integer.parseInt(f[3], 16);
++				long metric = Long.parseLong(f[6]);
++				if ((flags & 0x1) != 0 && metric < bestMetric) { // RTF_UP
++					best = f[0];
++					bestMetric = metric;
++				}
++			} catch (NumberFormatException e) {
++			}
++		}
++		if (best != null)
++			return best;
++		// /proc/net/ipv6_route: dest dest_len src src_len next_hop metric refcnt use flags iface
++		for (String line : readLines(new File("/proc/net/ipv6_route"))) {
++			String[] f = line.trim().split("\\s+");
++			if (f.length < 10 || !f[0].equals("00000000000000000000000000000000") || !f[1].equals("00"))
++				continue;
++			if (f[9].equals("lo"))
++				continue;
++			try {
++				long metric = Long.parseLong(f[5], 16);
++				if (metric < bestMetric) {
++					best = f[9];
++					bestMetric = metric;
++				}
++			} catch (NumberFormatException e) {
++			}
++		}
++		return best;
++	}
++
++	private static int readInt(File file, int fallback) {
++		List<String> lines = readLines(file);
++		if (lines.isEmpty())
++			return fallback;
++		try {
++			return Integer.parseInt(lines.get(0).trim());
++		} catch (NumberFormatException e) {
++			return fallback;
++		}
++	}
++
++	private static List<String> readLines(File file) {
++		List<String> lines = new ArrayList<>();
++		try (BufferedReader reader = new BufferedReader(new FileReader(file))) {
++			String line;
++			while ((line = reader.readLine()) != null)
++				lines.add(line);
++		} catch (IOException e) {
++		}
++		return lines;
++	}
++}
+diff --git a/src/api-impl/android/net/LinkAddress.java b/src/api-impl/android/net/LinkAddress.java
+new file mode 100644
+index 00000000..1206d836
+--- /dev/null
++++ b/src/api-impl/android/net/LinkAddress.java
+@@ -0,0 +1,99 @@
++package android.net;
++
++import java.net.Inet4Address;
++import java.net.Inet6Address;
++import java.net.InetAddress;
++
++public class LinkAddress {
++	private final InetAddress address;
++	private final int prefixLength;
++	private final int flags;
++	private final int scope;
++
++	public LinkAddress(InetAddress address, int prefixLength, int flags, int scope) {
++		if (address == null || prefixLength < 0 || prefixLength > (address instanceof Inet4Address ? 32 : 128))
++			throw new IllegalArgumentException("Bad LinkAddress " + address + "/" + prefixLength);
++		this.address = address;
++		this.prefixLength = prefixLength;
++		this.flags = flags;
++		this.scope = scope;
++	}
++
++	public LinkAddress(InetAddress address, int prefixLength) {
++		this(address, prefixLength, 0, scopeOf(address));
++	}
++
++	public LinkAddress(String address) {
++		this(parseAddress(address), parsePrefix(address));
++	}
++
++	public InetAddress getAddress() {
++		return address;
++	}
++
++	public int getPrefixLength() {
++		return prefixLength;
++	}
++
++	public int getFlags() {
++		return flags;
++	}
++
++	public int getScope() {
++		return scope;
++	}
++
++	public boolean isIpv4() {
++		return address instanceof Inet4Address;
++	}
++
++	public boolean isIpv6() {
++		return address instanceof Inet6Address;
++	}
++
++	private static int scopeOf(InetAddress address) {
++		// RT_SCOPE_HOST, RT_SCOPE_LINK, RT_SCOPE_UNIVERSE as the kernel reports them
++		if (address.isLoopbackAddress())
++			return 254;
++		if (address.isLinkLocalAddress())
++			return 253;
++		return 0;
++	}
++
++	private static InetAddress parseAddress(String text) {
++		int slash = text.indexOf('/');
++		if (slash < 0)
++			throw new IllegalArgumentException("Bad LinkAddress " + text);
++		try {
++			return InetAddress.getByName(text.substring(0, slash));
++		} catch (java.net.UnknownHostException e) {
++			throw new IllegalArgumentException("Bad LinkAddress " + text);
++		}
++	}
++
++	private static int parsePrefix(String text) {
++		try {
++			return Integer.parseInt(text.substring(text.indexOf('/') + 1));
++		} catch (NumberFormatException e) {
++			throw new IllegalArgumentException("Bad LinkAddress " + text);
++		}
++	}
++
++	@Override
++	public boolean equals(Object other) {
++		if (!(other instanceof LinkAddress))
++			return false;
++		LinkAddress o = (LinkAddress)other;
++		return address.equals(o.address) && prefixLength == o.prefixLength && flags == o.flags && scope == o.scope;
++	}
++
++	@Override
++	public int hashCode() {
++		return address.hashCode() + 11 * prefixLength + 19 * flags + 43 * scope;
++	}
++
++	@Override
++	public String toString() {
++		return address.getHostAddress() + "/" + prefixLength;
++	}
++}
+diff --git a/src/api-impl/android/net/LinkProperties.java b/src/api-impl/android/net/LinkProperties.java
+index 1ef518b5..89456498 100644
+--- a/src/api-impl/android/net/LinkProperties.java
++++ b/src/api-impl/android/net/LinkProperties.java
+@@ -1,4 +1,128 @@
+ package android.net;
+ 
++import java.net.InetAddress;
++import java.util.ArrayList;
++import java.util.Collections;
++import java.util.List;
++
+ public class LinkProperties {
++	private String interfaceName;
++	private final List<LinkAddress> linkAddresses = new ArrayList<>();
++	private final List<InetAddress> dnsServers = new ArrayList<>();
++	private String domains;
++	private int mtu;
++
++	public LinkProperties() {}
++
++	public LinkProperties(LinkProperties source) {
++		if (source != null) {
++			interfaceName = source.interfaceName;
++			linkAddresses.addAll(source.linkAddresses);
++			dnsServers.addAll(source.dnsServers);
++			domains = source.domains;
++			mtu = source.mtu;
++		}
++	}
++
++	static LinkProperties fromHost(HostNetwork host) {
++		LinkProperties properties = new LinkProperties();
++		properties.interfaceName = host.interfaceName;
++		properties.linkAddresses.addAll(host.linkAddresses);
++		properties.dnsServers.addAll(host.dnsServers);
++		properties.domains = host.domains;
++		properties.mtu = host.mtu;
++		return properties;
++	}
++
++	public String getInterfaceName() {
++		return interfaceName;
++	}
++
++	public void setInterfaceName(String name) {
++		interfaceName = name;
++	}
++
++	public List<LinkAddress> getLinkAddresses() {
++		return Collections.unmodifiableList(linkAddresses);
++	}
++
++	public List<InetAddress> getAddresses() {
++		List<InetAddress> addresses = new ArrayList<>();
++		for (LinkAddress address : linkAddresses)
++			addresses.add(address.getAddress());
++		return Collections.unmodifiableList(addresses);
++	}
++
++	public boolean addLinkAddress(LinkAddress address) {
++		if (address == null || linkAddresses.contains(address))
++			return false;
++		return linkAddresses.add(address);
++	}
++
++	public void setLinkAddresses(java.util.Collection<LinkAddress> addresses) {
++		linkAddresses.clear();
++		for (LinkAddress address : addresses)
++			addLinkAddress(address);
++	}
++
++	public List<InetAddress> getDnsServers() {
++		return Collections.unmodifiableList(dnsServers);
++	}
++
++	public void setDnsServers(java.util.Collection<InetAddress> servers) {
++		dnsServers.clear();
++		dnsServers.addAll(servers);
++	}
++
++	public String getDomains() {
++		return domains;
++	}
++
++	public void setDomains(String domains) {
++		this.domains = domains;
++	}
++
++	public int getMtu() {
++		return mtu;
++	}
++
++	public void setMtu(int mtu) {
++		this.mtu = mtu;
++	}
++
++	public ProxyInfo getHttpProxy() {
++		return null;
++	}
++
++	public boolean isPrivateDnsActive() {
++		return false;
++	}
++
++	public String getPrivateDnsServerName() {
++		return null;
++	}
++
++	public boolean isWakeOnLanSupported() {
++		return false;
++	}
++
++	@Override
++	public boolean equals(Object other) {
++		if (!(other instanceof LinkProperties))
++			return false;
++		LinkProperties o = (LinkProperties)other;
++		return java.util.Objects.equals(interfaceName, o.interfaceName) && linkAddresses.equals(o.linkAddresses)
++		    && dnsServers.equals(o.dnsServers) && java.util.Objects.equals(domains, o.domains) && mtu == o.mtu;
++	}
++
++	@Override
++	public int hashCode() {
++		return java.util.Objects.hash(interfaceName, linkAddresses, dnsServers, domains, mtu);
++	}
++
++	@Override
++	public String toString() {
++		return "{InterfaceName: " + interfaceName + " LinkAddresses: " + linkAddresses + " DnsAddresses: " + dnsServers
++		    + " Domains: " + domains + " MTU: " + mtu + "}";
++	}
+ }
+diff --git a/src/api-impl/android/net/Network.java b/src/api-impl/android/net/Network.java
+index 04c98e39..0d2b6f94 100644
+--- a/src/api-impl/android/net/Network.java
++++ b/src/api-impl/android/net/Network.java
+@@ -1,7 +1,73 @@
+ package android.net;
+ 
++import java.io.FileDescriptor;
++import java.io.IOException;
++import java.net.DatagramSocket;
++import java.net.InetAddress;
++import java.net.Proxy;
++import java.net.Socket;
++import java.net.URL;
++import java.net.URLConnection;
++import java.net.UnknownHostException;
++import javax.net.SocketFactory;
++
+ public class Network {
++	/* the host has one default network; Android numbers its networks from 100 */
++	static final Network DEFAULT = new Network(100);
++
++	private final int netId;
++
++	public Network() {
++		this(100);
++	}
++
++	Network(int netId) {
++		this.netId = netId;
++	}
++
+ 	public long getNetworkHandle() {
+-		return 1L;
++		return ((long)netId << 32) | 0xfacade;
++	}
++
++	public InetAddress[] getAllByName(String host) throws UnknownHostException {
++		return InetAddress.getAllByName(host);
++	}
++
++	public InetAddress getByName(String host) throws UnknownHostException {
++		return InetAddress.getByName(host);
++	}
++
++	public URLConnection openConnection(URL url) throws IOException {
++		return url.openConnection();
++	}
++
++	public URLConnection openConnection(URL url, Proxy proxy) throws IOException {
++		return url.openConnection(proxy);
++	}
++
++	public SocketFactory getSocketFactory() {
++		return SocketFactory.getDefault();
++	}
++
++	/* every socket already uses the host's only network */
++	public void bindSocket(Socket socket) throws IOException {}
++
++	public void bindSocket(DatagramSocket socket) throws IOException {}
++
++	public void bindSocket(FileDescriptor fd) throws IOException {}
++
++	@Override
++	public boolean equals(Object other) {
++		return other instanceof Network && ((Network)other).netId == netId;
++	}
++
++	@Override
++	public int hashCode() {
++		return netId * 11;
++	}
++
++	@Override
++	public String toString() {
++		return Integer.toString(netId);
+ 	}
+ }
+diff --git a/src/api-impl/android/net/NetworkCapabilities.java b/src/api-impl/android/net/NetworkCapabilities.java
+index 3419af0b..9ba82b7e 100644
+--- a/src/api-impl/android/net/NetworkCapabilities.java
++++ b/src/api-impl/android/net/NetworkCapabilities.java
+@@ -64,6 +64,111 @@ public final class NetworkCapabilities {
+ 
+ 	private long mNetworkCapabilities = DEFAULT_CAPABILITIES;
+ 	private long mTransportTypes;
++	private int mLinkUpBandwidthKbps;
++	private int mLinkDownBandwidthKbps;
++
++	public static final int SIGNAL_STRENGTH_UNSPECIFIED = Integer.MIN_VALUE;
++
++	public NetworkCapabilities() {}
++
++	public NetworkCapabilities(NetworkCapabilities nc) {
++		if (nc != null)
++			set(nc);
++	}
++
++	void set(NetworkCapabilities nc) {
++		mNetworkCapabilities = nc.mNetworkCapabilities;
++		mTransportTypes = nc.mTransportTypes;
++		mLinkUpBandwidthKbps = nc.mLinkUpBandwidthKbps;
++		mLinkDownBandwidthKbps = nc.mLinkDownBandwidthKbps;
++	}
++
++	void clearAll() {
++		mNetworkCapabilities = 0;
++		mTransportTypes = 0;
++		mLinkUpBandwidthKbps = 0;
++		mLinkDownBandwidthKbps = 0;
++	}
++
++	public int[] getCapabilities() {
++		return bits(mNetworkCapabilities);
++	}
++
++	public int[] getTransportTypes() {
++		return bits(mTransportTypes);
++	}
++
++	private static int[] bits(long mask) {
++		int[] out = new int[Long.bitCount(mask)];
++		int n = 0;
++		for (int i = 0; i < 64; i++)
++			if ((mask & (1L << i)) != 0)
++				out[n++] = i;
++		return out;
++	}
++
++	public NetworkCapabilities setLinkUpstreamBandwidthKbps(int upKbps) {
++		mLinkUpBandwidthKbps = upKbps;
++		return this;
++	}
++
++	public int getLinkUpstreamBandwidthKbps() {
++		return mLinkUpBandwidthKbps;
++	}
++
++	public NetworkCapabilities setLinkDownstreamBandwidthKbps(int downKbps) {
++		mLinkDownBandwidthKbps = downKbps;
++		return this;
++	}
++
++	public int getLinkDownstreamBandwidthKbps() {
++		return mLinkDownBandwidthKbps;
++	}
++
++	public int getSignalStrength() {
++		return SIGNAL_STRENGTH_UNSPECIFIED;
++	}
++
++	public NetworkSpecifier getNetworkSpecifier() {
++		return null;
++	}
++
++	public int getOwnerUid() {
++		return android.os.Process.myUid();
++	}
++
++	public boolean hasEnterpriseId(int enterpriseId) {
++		return false;
++	}
++
++	/* every requested capability is offered, and one of the requested transports if any were named */
++	boolean satisfiedByNetworkCapabilities(NetworkCapabilities offered) {
++		if ((offered.mNetworkCapabilities & mNetworkCapabilities) != mNetworkCapabilities)
++			return false;
++		return mTransportTypes == 0 || (offered.mTransportTypes & mTransportTypes) != 0;
++	}
++
++	@Override
++	public boolean equals(Object other) {
++		if (!(other instanceof NetworkCapabilities))
++			return false;
++		NetworkCapabilities o = (NetworkCapabilities)other;
++		return mNetworkCapabilities == o.mNetworkCapabilities && mTransportTypes == o.mTransportTypes
++		    && mLinkUpBandwidthKbps == o.mLinkUpBandwidthKbps && mLinkDownBandwidthKbps == o.mLinkDownBandwidthKbps;
++	}
++
++	@Override
++	public int hashCode() {
++		return Long.hashCode(mNetworkCapabilities) * 17 + Long.hashCode(mTransportTypes) * 5
++		    + mLinkUpBandwidthKbps * 13 + mLinkDownBandwidthKbps * 7;
++	}
++
++	@Override
++	public String toString() {
++		return "[ Transports: " + java.util.Arrays.toString(getTransportTypes()) + " Capabilities: "
++		    + java.util.Arrays.toString(getCapabilities()) + " LinkUpBandwidth>=" + mLinkUpBandwidthKbps
++		    + "Kbps LinkDnBandwidth>=" + mLinkDownBandwidthKbps + "Kbps ]";
++	}
+ 
+ 	public boolean hasCapability(int capability) {
+ 		if (!isValidCapability(capability))
+diff --git a/src/api-impl/android/net/NetworkInfo.java b/src/api-impl/android/net/NetworkInfo.java
+index 75fba76d..b21b303d 100644
+--- a/src/api-impl/android/net/NetworkInfo.java
++++ b/src/api-impl/android/net/NetworkInfo.java
+@@ -2,64 +2,93 @@ package android.net;
+ 
+ public class NetworkInfo {
+ 	public enum State {
+-		CONNECTED,
+ 		CONNECTING,
+-		DISCONNECTED,
+-		DISCONNECTING,
++		CONNECTED,
+ 		SUSPENDED,
++		DISCONNECTING,
++		DISCONNECTED,
+ 		UNKNOWN
+ 	}
+ 
+-	public enum DetailedState {}
++	public enum DetailedState {
++		IDLE,
++		SCANNING,
++		CONNECTING,
++		AUTHENTICATING,
++		OBTAINING_IPADDR,
++		CONNECTED,
++		SUSPENDED,
++		DISCONNECTING,
++		DISCONNECTED,
++		FAILED,
++		BLOCKED,
++		VERIFYING_POOR_LINK,
++		CAPTIVE_PORTAL_CHECK
++	}
+ 
+-	private State state = State.DISCONNECTED;
++	private final State state;
++	private final int type;
+ 
+ 	public NetworkInfo(boolean available) {
+-		state = available ? State.CONNECTED : State.DISCONNECTED;
++		this(available, ConnectivityManager.TYPE_WIFI);
+ 	}
+ 
+-	public NetworkInfo.State getState() {
+-		return state;
++	NetworkInfo(boolean available, int type) {
++		this.state = available ? State.CONNECTED : State.DISCONNECTED;
++		this.type = type;
+ 	}
+ 
+-	public int getType() {
+-		return state == State.CONNECTED ? /*TYPE_WIFI*/ 0x1 : 0x0;
++	public NetworkInfo.State getState() {
++		return state;
+ 	}
+ 
+-	public boolean isConnected() {
+-		return state == State.CONNECTED;
++	public DetailedState getDetailedState() {
++		return state == State.CONNECTED ? DetailedState.CONNECTED : DetailedState.DISCONNECTED;
+ 	}
+ 
+-	public boolean isConnectedOrConnecting() {
+-		return state == State.CONNECTED;
++	public int getType() {
++		return state == State.CONNECTED ? type : ConnectivityManager.TYPE_NONE;
+ 	}
+ 
+-	public boolean isFailover() {
+-		return false;
++	public String getTypeName() {
++		switch (getType()) {
++			case ConnectivityManager.TYPE_WIFI:
++				return "WIFI";
++			case ConnectivityManager.TYPE_ETHERNET:
++				return "ETHERNET";
++			case ConnectivityManager.TYPE_MOBILE:
++				return "MOBILE";
++			default:
++				return "NONE";
++		}
+ 	}
+ 
+ 	public int getSubtype() {
+ 		return 0; // NETWORK_TYPE_UNKNOWN
+ 	}
+ 
+-	public boolean isRoaming() {
+-		return false;
++	public String getSubtypeName() {
++		return "";
+ 	}
+ 
+-	public String getTypeName() {
+-		return "UNKNOWN";
++	public boolean isConnected() {
++		return state == State.CONNECTED;
+ 	}
+ 
+-	public String getSubtypeName() {
+-		return "UNKNOWN";
++	public boolean isConnectedOrConnecting() {
++		return state == State.CONNECTED;
+ 	}
+ 
+ 	public boolean isAvailable() {
++		return state == State.CONNECTED;
++	}
++
++	public boolean isFailover() {
+ 		return false;
+ 	}
+ 
+-	public DetailedState getDetailedState() {
+-		return null;
++	public boolean isRoaming() {
++		return false;
+ 	}
+ 
+ 	public String getExtraInfo() {
+@@ -69,4 +98,9 @@ public class NetworkInfo {
+ 	public String getReason() {
+ 		return null;
+ 	}
++
++	@Override
++	public String toString() {
++		return "[type: " + getTypeName() + ", state: " + state + "/" + getDetailedState() + ", available: " + isAvailable() + "]";
++	}
+ }
+diff --git a/src/api-impl/android/net/NetworkRequest.java b/src/api-impl/android/net/NetworkRequest.java
+index 1aa9af26..dd714737 100644
+--- a/src/api-impl/android/net/NetworkRequest.java
++++ b/src/api-impl/android/net/NetworkRequest.java
+@@ -1,15 +1,97 @@
+ package android.net;
+ 
++import java.util.Arrays;
++
+ public class NetworkRequest {
++	final NetworkCapabilities capabilities;
++
++	NetworkRequest(NetworkCapabilities capabilities) {
++		this.capabilities = capabilities;
++	}
+ 
+-	public class Builder {
++	public static class Builder {
++		private final NetworkCapabilities capabilities = new NetworkCapabilities();
++
++		public Builder() {}
++
++		public Builder(NetworkRequest request) {
++			capabilities.set(request.capabilities);
++		}
+ 
+ 		public NetworkRequest build() {
+-			return new NetworkRequest();
++			return new NetworkRequest(new NetworkCapabilities(capabilities));
+ 		}
+ 
+ 		public Builder addCapability(int capability) {
++			capabilities.addCapability(capability);
++			return this;
++		}
++
++		public Builder removeCapability(int capability) {
++			capabilities.removeCapability(capability);
++			return this;
++		}
++
++		public Builder clearCapabilities() {
++			capabilities.clearAll();
++			return this;
++		}
++
++		public Builder addTransportType(int transportType) {
++			capabilities.addTransportType(transportType);
++			return this;
++		}
++
++		public Builder removeTransportType(int transportType) {
++			capabilities.removeTransportType(transportType);
++			return this;
++		}
++
++		public Builder setNetworkSpecifier(String networkSpecifier) {
+ 			return this;
+ 		}
++
++		public Builder setIncludeOtherUidNetworks(boolean include) {
++			return this;
++		}
++	}
++
++	public boolean hasCapability(int capability) {
++		return capabilities.hasCapability(capability);
++	}
++
++	public boolean hasTransport(int transportType) {
++		return capabilities.hasTransport(transportType);
++	}
++
++	public int[] getCapabilities() {
++		return capabilities.getCapabilities();
++	}
++
++	public int[] getTransportTypes() {
++		return capabilities.getTransportTypes();
++	}
++
++	public boolean canBeSatisfiedBy(NetworkCapabilities offered) {
++		return offered != null && capabilities.satisfiedByNetworkCapabilities(offered);
++	}
++
++	public NetworkSpecifier getNetworkSpecifier() {
++		return null;
++	}
++
++	@Override
++	public boolean equals(Object other) {
++		return other instanceof NetworkRequest && capabilities.equals(((NetworkRequest)other).capabilities);
++	}
++
++	@Override
++	public int hashCode() {
++		return capabilities.hashCode();
++	}
++
++	@Override
++	public String toString() {
++		return "NetworkRequest [ " + capabilities + " ]";
+ 	}
+ }
+diff --git a/src/api-impl/android/net/NetworkSpecifier.java b/src/api-impl/android/net/NetworkSpecifier.java
+new file mode 100644
+index 00000000..631f059d
+--- /dev/null
++++ b/src/api-impl/android/net/NetworkSpecifier.java
+@@ -0,0 +1,5 @@
++package android.net;
++
++public abstract class NetworkSpecifier {
++	public NetworkSpecifier() {}
++}
+diff --git a/src/api-impl/android/net/ProxyInfo.java b/src/api-impl/android/net/ProxyInfo.java
+new file mode 100644
+index 00000000..c5dfafaa
+--- /dev/null
++++ b/src/api-impl/android/net/ProxyInfo.java
+@@ -0,0 +1,31 @@
++package android.net;
++
++public class ProxyInfo {
++	private final String host;
++	private final int port;
++
++	private ProxyInfo(String host, int port) {
++		this.host = host;
++		this.port = port;
++	}
++
++	public static ProxyInfo buildDirectProxy(String host, int port) {
++		return new ProxyInfo(host, port);
++	}
++
++	public String getHost() {
++		return host;
++	}
++
++	public int getPort() {
++		return port;
++	}
++
++	public String[] getExclusionList() {
++		return new String[0];
++	}
++
++	public Uri getPacFileUrl() {
++		return Uri.EMPTY;
++	}
++}
+diff --git a/src/api-impl/android/net/nsd/NsdManager.java b/src/api-impl/android/net/nsd/NsdManager.java
+index 5c90f393..7bc9190f 100644
+--- a/src/api-impl/android/net/nsd/NsdManager.java
++++ b/src/api-impl/android/net/nsd/NsdManager.java
+@@ -1,4 +1,70 @@
+ package android.net.nsd;
+ 
++/* There is no mDNS service here; requests fail through the listener the way Android reports a daemon error. */
+ public class NsdManager {
++	public static final int PROTOCOL_DNS_SD = 0x0001;
++	public static final int FAILURE_INTERNAL_ERROR = 0;
++	public static final int FAILURE_ALREADY_ACTIVE = 3;
++	public static final int FAILURE_MAX_LIMIT = 4;
++	public static final String ACTION_NSD_STATE_CHANGED = "android.net.nsd.STATE_CHANGED";
++
++	public interface DiscoveryListener {
++		void onStartDiscoveryFailed(String serviceType, int errorCode);
++
++		void onStopDiscoveryFailed(String serviceType, int errorCode);
++
++		void onDiscoveryStarted(String serviceType);
++
++		void onDiscoveryStopped(String serviceType);
++
++		void onServiceFound(NsdServiceInfo serviceInfo);
++
++		void onServiceLost(NsdServiceInfo serviceInfo);
++	}
++
++	public interface RegistrationListener {
++		void onRegistrationFailed(NsdServiceInfo serviceInfo, int errorCode);
++
++		void onUnregistrationFailed(NsdServiceInfo serviceInfo, int errorCode);
++
++		void onServiceRegistered(NsdServiceInfo serviceInfo);
++
++		void onServiceUnregistered(NsdServiceInfo serviceInfo);
++	}
++
++	public interface ResolveListener {
++		void onResolveFailed(NsdServiceInfo serviceInfo, int errorCode);
++
++		void onServiceResolved(NsdServiceInfo serviceInfo);
++
++		default void onResolutionStopped(NsdServiceInfo serviceInfo) {}
++
++		default void onStopResolutionFailed(NsdServiceInfo serviceInfo, int errorCode) {}
++	}
++
++	public void discoverServices(String serviceType, int protocolType, DiscoveryListener listener) {
++		if (listener == null)
++			throw new IllegalArgumentException("listener cannot be null");
++		listener.onStartDiscoveryFailed(serviceType, FAILURE_INTERNAL_ERROR);
++	}
++
++	public void stopServiceDiscovery(DiscoveryListener listener) {
++		throw new IllegalArgumentException("listener not registered");
++	}
++
++	public void registerService(NsdServiceInfo serviceInfo, int protocolType, RegistrationListener listener) {
++		if (listener == null)
++			throw new IllegalArgumentException("listener cannot be null");
++		listener.onRegistrationFailed(serviceInfo, FAILURE_INTERNAL_ERROR);
++	}
++
++	public void unregisterService(RegistrationListener listener) {
++		throw new IllegalArgumentException("listener not registered");
++	}
++
++	public void resolveService(NsdServiceInfo serviceInfo, ResolveListener listener) {
++		if (listener == null)
++			throw new IllegalArgumentException("listener cannot be null");
++		listener.onResolveFailed(serviceInfo, FAILURE_INTERNAL_ERROR);
++	}
+ }
+diff --git a/src/api-impl/android/net/nsd/NsdServiceInfo.java b/src/api-impl/android/net/nsd/NsdServiceInfo.java
+new file mode 100644
+index 00000000..a464620e
+--- /dev/null
++++ b/src/api-impl/android/net/nsd/NsdServiceInfo.java
+@@ -0,0 +1,65 @@
++package android.net.nsd;
++
++import java.net.InetAddress;
++import java.util.Collections;
++import java.util.HashMap;
++import java.util.Map;
++
++public final class NsdServiceInfo {
++	private String serviceName;
++	private String serviceType;
++	private InetAddress host;
++	private int port;
++	private final Map<String, byte[]> attributes = new HashMap<>();
++
++	public NsdServiceInfo() {}
++
++	public String getServiceName() {
++		return serviceName;
++	}
++
++	public void setServiceName(String serviceName) {
++		this.serviceName = serviceName;
++	}
++
++	public String getServiceType() {
++		return serviceType;
++	}
++
++	public void setServiceType(String serviceType) {
++		this.serviceType = serviceType;
++	}
++
++	public InetAddress getHost() {
++		return host;
++	}
++
++	public void setHost(InetAddress host) {
++		this.host = host;
++	}
++
++	public int getPort() {
++		return port;
++	}
++
++	public void setPort(int port) {
++		this.port = port;
++	}
++
++	public void setAttribute(String key, String value) {
++		attributes.put(key, value != null ? value.getBytes() : null);
++	}
++
++	public void removeAttribute(String key) {
++		attributes.remove(key);
++	}
++
++	public Map<String, byte[]> getAttributes() {
++		return Collections.unmodifiableMap(attributes);
++	}
++
++	@Override
++	public String toString() {
++		return "name: " + serviceName + ", type: " + serviceType + ", host: " + host + ", port: " + port;
++	}
++}

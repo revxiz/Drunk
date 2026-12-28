@@ -1,0 +1,518 @@
+diff --git a/src/api-impl-jni/widgets/WrapperWidget.c b/src/api-impl-jni/widgets/WrapperWidget.c
+index 89a991ad..bf9bc0a2 100644
+--- a/src/api-impl-jni/widgets/WrapperWidget.c
++++ b/src/api-impl-jni/widgets/WrapperWidget.c
+@@ -41,7 +41,7 @@ static void wrapper_widget_get_property(GObject *object, guint property_id, GVal
+ 		case ATL_ID: {
+ 			jint id_jint = (*env)->CallIntMethod(env, jobj, handle_cache.view.getId);
+ 			if ((*env)->ExceptionCheck(env))
+-				(*env)->ExceptionDescribe(env);
++				atl_report_exception(env);
+ 
+ 			const char *id = g_markup_printf_escaped("0x%08x", id_jint);
+ 			g_value_set_string(value, id);
+@@ -51,7 +51,7 @@ static void wrapper_widget_get_property(GObject *object, guint property_id, GVal
+ 		case ATL_ID_NAME: {
+ 			jstring id_name_jstring = (*env)->CallObjectMethod(env, jobj, handle_cache.view.getIdName);
+ 			if ((*env)->ExceptionCheck(env))
+-				(*env)->ExceptionDescribe(env);
++				atl_report_exception(env);
+ 
+ 			const char *id_name = (*env)->GetStringUTFChars(env, id_name_jstring, NULL);
+ 			g_value_set_string(value, id_name);
+@@ -63,7 +63,7 @@ static void wrapper_widget_get_property(GObject *object, guint property_id, GVal
+ 		case ATL_CLASS_NAME: {
+ 			jstring class_name_jstring = (*env)->CallObjectMethod(env, class, _METHOD(_CLASS(class), "getName", "()Ljava/lang/String;"));
+ 			if ((*env)->ExceptionCheck(env))
+-				(*env)->ExceptionDescribe(env);
++				atl_report_exception(env);
+ 
+ 			const char *class_name = (*env)->GetStringUTFChars(env, class_name_jstring, NULL);
+ 			g_value_set_string(value, class_name);
+@@ -75,7 +75,7 @@ static void wrapper_widget_get_property(GObject *object, guint property_id, GVal
+ 		case ATL_SUPER_CLASS_NAMES: {
+ 			jstring super_classes_names_obj = (*env)->CallObjectMethod(env, jobj, handle_cache.view.getAllSuperClasses);
+ 			if ((*env)->ExceptionCheck(env))
+-				(*env)->ExceptionDescribe(env);
++				atl_report_exception(env);
+ 
+ 			const char *super_classes_names = (*env)->GetStringUTFChars(env, super_classes_names_obj, NULL);
+ 			g_value_set_string(value, super_classes_names);
+@@ -155,7 +155,7 @@ void wrapper_widget_allocate(GtkWidget *widget, int width, int height, int basel
+ 		(*wrapper->jvm)->GetEnv(wrapper->jvm, (void **)&env, JNI_VERSION_1_6);
+ 		(*env)->CallVoidMethod(env, wrapper->jobj, wrapper->computeScroll_method);
+ 		if ((*env)->ExceptionCheck(env))
+-			(*env)->ExceptionDescribe(env);
++			atl_report_exception(env);
+ 		allocation.x = -(*env)->CallIntMethod(env, wrapper->jobj, handle_cache.view.getScrollX);
+ 		allocation.y = -(*env)->CallIntMethod(env, wrapper->jobj, handle_cache.view.getScrollY);
+ 	}
+@@ -194,7 +194,7 @@ static void wrapper_widget_snapshot(GtkWidget *widget, GdkSnapshot *snapshot)
+ 		_SET_LONG_FIELD(wrapper->canvas, "snapshot", _INTPTR(snapshot));
+ 		(*env)->CallVoidMethod(env, wrapper->jobj, wrapper->draw_method, wrapper->canvas);
+ 		if ((*env)->ExceptionCheck(env))
+-			(*env)->ExceptionDescribe(env);
++			atl_report_exception(env);
+ 	} else {
+ 		GtkWidget *widget = &wrapper->parent_instance;
+ 		GtkWidget *child = gtk_widget_get_first_child(widget);
+@@ -273,11 +273,12 @@ static bool on_click(GtkGestureClick *gesture, int n_press, double x, double y,
+ 
+ 	bool ret = (*env)->CallBooleanMethod(env, this, handle_cache.view.performClick);
+ 	if ((*env)->ExceptionCheck(env))
+-		(*env)->ExceptionDescribe(env);
++		atl_report_exception(env);
+ 
+ 	return ret;
+ }
+ 
++#define KEYCODE_UNKNOWN       0
+ #define KEYCODE_0             7 /* KEYCODE_[1-9] = [8-16] */
+ #define KEYCODE_DPAD_UP       19
+ #define KEYCODE_DPAD_DOWN     20
+@@ -286,6 +287,10 @@ static bool on_click(GtkGestureClick *gesture, int n_press, double x, double y,
+ #define KEYCODE_A             29 /* KEYCODE_[B-Z] = [30-54] */
+ #define KEYCODE_COMMA         55
+ #define KEYCODE_PERIOD        56
++#define KEYCODE_ALT_LEFT      57
++#define KEYCODE_ALT_RIGHT     58
++#define KEYCODE_SHIFT_LEFT    59
++#define KEYCODE_SHIFT_RIGHT   60
+ #define KEYCODE_TAB           61
+ #define KEYCODE_SPACE         62
+ #define KEYCODE_ENTER         66
+@@ -301,15 +306,27 @@ static bool on_click(GtkGestureClick *gesture, int n_press, double x, double y,
+ #define KEYCODE_SLASH         76
+ #define KEYCODE_AT            77
+ #define KEYCODE_PLUS          81
++#define KEYCODE_MENU          82
+ #define KEYCODE_PAGE_UP       92
+ #define KEYCODE_PAGE_DOWN     93
+ #define KEYCODE_ESCAPE        111
+ #define KEYCODE_FORWARD_DEL   112
++#define KEYCODE_CTRL_LEFT     113
++#define KEYCODE_CTRL_RIGHT    114
++#define KEYCODE_CAPS_LOCK     115
++#define KEYCODE_META_LEFT     117
++#define KEYCODE_META_RIGHT    118
+ #define KEYCODE_MOVE_HOME     122
+ #define KEYCODE_MOVE_END      123
+ #define KEYCODE_INSERT        124
+ #define KEYCODE_F1            131 /* KEYCODE_F[2-12] = [132-142] */
+ #define KEYCODE_NUMPAD_0      144 /* KEYCODE_NUMPAD_[1-9] = [145-153] */
++#define KEYCODE_NUMPAD_DIVIDE   154
++#define KEYCODE_NUMPAD_MULTIPLY 155
++#define KEYCODE_NUMPAD_SUBTRACT 156
++#define KEYCODE_NUMPAD_ADD      157
++#define KEYCODE_NUMPAD_DOT      158
++#define KEYCODE_NUMPAD_ENTER    160
+ 
+ static int map_key_code(int key_code)
+ {
+@@ -337,6 +354,7 @@ static int map_key_code(int key_code)
+ 		case GDK_KEY_period:
+ 			return KEYCODE_PERIOD;
+ 		case GDK_KEY_Tab:
++		case GDK_KEY_ISO_Left_Tab:
+ 			return KEYCODE_TAB;
+ 		case GDK_KEY_space:
+ 			return KEYCODE_SPACE;
+@@ -380,8 +398,41 @@ static int map_key_code(int key_code)
+ 			return KEYCODE_MOVE_END;
+ 		case GDK_KEY_Insert:
+ 			return KEYCODE_INSERT;
++		case GDK_KEY_Shift_L:
++			return KEYCODE_SHIFT_LEFT;
++		case GDK_KEY_Shift_R:
++			return KEYCODE_SHIFT_RIGHT;
++		case GDK_KEY_Control_L:
++			return KEYCODE_CTRL_LEFT;
++		case GDK_KEY_Control_R:
++			return KEYCODE_CTRL_RIGHT;
++		case GDK_KEY_Alt_L:
++			return KEYCODE_ALT_LEFT;
++		case GDK_KEY_Alt_R:
++		case GDK_KEY_ISO_Level3_Shift:
++			return KEYCODE_ALT_RIGHT;
++		case GDK_KEY_Super_L:
++			return KEYCODE_META_LEFT;
++		case GDK_KEY_Super_R:
++			return KEYCODE_META_RIGHT;
++		case GDK_KEY_Caps_Lock:
++			return KEYCODE_CAPS_LOCK;
++		case GDK_KEY_Menu:
++			return KEYCODE_MENU;
++		case GDK_KEY_KP_Divide:
++			return KEYCODE_NUMPAD_DIVIDE;
++		case GDK_KEY_KP_Multiply:
++			return KEYCODE_NUMPAD_MULTIPLY;
++		case GDK_KEY_KP_Subtract:
++			return KEYCODE_NUMPAD_SUBTRACT;
++		case GDK_KEY_KP_Add:
++			return KEYCODE_NUMPAD_ADD;
++		case GDK_KEY_KP_Decimal:
++			return KEYCODE_NUMPAD_DOT;
++		case GDK_KEY_KP_Enter:
++			return KEYCODE_NUMPAD_ENTER;
+ 		default:
+-			return key_code;
++			return KEYCODE_UNKNOWN;
+ 	}
+ }
+ 
+@@ -410,28 +461,74 @@ static int map_meta_state(GdkModifierType state)
+ #define ACTION_DOWN 0
+ #define ACTION_UP   1
+ 
+-static gboolean on_key_pressed(GtkEventControllerKey *controller, guint keyval, guint keycode, GdkModifierType state, WrapperWidget *wrapper)
++#define SOURCE_KEYBOARD 0x101
++/* X11/Wayland keycodes are Linux evdev codes plus 8; Android scan codes are evdev codes */
++#define EVDEV_OFFSET 8
++
++/* Android keycodes name the physical key, so Shift+1 is still KEYCODE_1 */
++static int unshifted_keyval(GtkEventControllerKey *controller, guint keyval, guint keycode)
+ {
+-	JNIEnv *env = get_jni_env();
++	guint base_keyval;
++	GdkDisplay *display = gtk_widget_get_display(gtk_event_controller_get_widget(GTK_EVENT_CONTROLLER(controller)));
++	if (gdk_display_translate_key(display, keycode, 0, gtk_event_controller_key_get_group(controller), &base_keyval, NULL, NULL, NULL))
++		return base_keyval;
++	return keyval;
++}
++
++static guint8 key_repeat_count[256];
++/* one key press can be offered to the activity and then to views; count it once */
++static GdkEvent *last_key_event;
++static int last_key_repeat;
+ 
+-	jobject key_event = (*env)->NewObject(env, handle_cache.key_event.class, handle_cache.key_event.constructor, (jlong)0, (jlong)0, ACTION_DOWN, map_key_code(keyval), 0, map_meta_state(state));
++static int key_repeat(GtkEventControllerKey *controller, int action, guint keycode)
++{
++	GdkEvent *event = gtk_event_controller_get_current_event(GTK_EVENT_CONTROLLER(controller));
++	if (event && event == last_key_event)
++		return last_key_repeat;
++	if (last_key_event)
++		gdk_event_unref(last_key_event);
++	last_key_event = event ? gdk_event_ref(event) : NULL;
++
++	int repeat = 0;
++	if (keycode < G_N_ELEMENTS(key_repeat_count)) {
++		if (action == ACTION_DOWN)
++			repeat = key_repeat_count[keycode] < G_MAXUINT8 ? key_repeat_count[keycode]++ : G_MAXUINT8;
++		else
++			key_repeat_count[keycode] = 0;
++	}
++	last_key_repeat = repeat;
++	return repeat;
++}
++
++jobject atl_key_event_new(JNIEnv *env, GtkEventControllerKey *controller, int action, guint keyval, guint keycode, GdkModifierType state)
++{
++	int scan_code = keycode >= EVDEV_OFFSET ? keycode - EVDEV_OFFSET : 0;
++	jobject key_event = (*env)->NewObject(env, handle_cache.key_event.class, handle_cache.key_event.constructor, (jlong)0, (jlong)0, action,
++	                                      map_key_code(unshifted_keyval(controller, keyval, keycode)), key_repeat(controller, action, keycode),
++	                                      map_meta_state(state), 0, scan_code, 0, SOURCE_KEYBOARD);
+ 	_SET_INT_FIELD(key_event, "unicodeValue", gdk_keyval_to_unicode(keyval));
++	return key_event;
++}
++
++static gboolean dispatch_key_event(GtkEventControllerKey *controller, int action, guint keyval, guint keycode, GdkModifierType state, WrapperWidget *wrapper)
++{
++	JNIEnv *env = atl_push_local_frame();
++	jobject key_event = atl_key_event_new(env, controller, action, keyval, keycode, state);
+ 	gboolean ret = (*env)->CallBooleanMethod(env, wrapper->jobj, handle_cache.view.dispatchKeyEvent, key_event);
+ 	if ((*env)->ExceptionCheck(env))
+-		(*env)->ExceptionDescribe(env);
++		atl_report_exception(env);
++	atl_pop_local_frame(env);
+ 	return ret;
+ }
+ 
+-static gboolean on_key_released(GtkEventControllerKey *controller, guint keyval, guint keycode, GdkModifierType state, WrapperWidget *wrapper)
++static gboolean on_key_pressed(GtkEventControllerKey *controller, guint keyval, guint keycode, GdkModifierType state, WrapperWidget *wrapper)
+ {
+-	JNIEnv *env = get_jni_env();
++	return dispatch_key_event(controller, ACTION_DOWN, keyval, keycode, state, wrapper);
++}
+ 
+-	jobject key_event = (*env)->NewObject(env, handle_cache.key_event.class, handle_cache.key_event.constructor, (jlong)0, (jlong)0, ACTION_UP, map_key_code(keyval), 0, map_meta_state(state));
+-	_SET_INT_FIELD(key_event, "unicodeValue", gdk_keyval_to_unicode(keyval));
+-	gboolean ret = (*env)->CallBooleanMethod(env, wrapper->jobj, handle_cache.view.dispatchKeyEvent, key_event);
+-	if ((*env)->ExceptionCheck(env))
+-		(*env)->ExceptionDescribe(env);
+-	return ret;
++static void on_key_released(GtkEventControllerKey *controller, guint keyval, guint keycode, GdkModifierType state, WrapperWidget *wrapper)
++{
++	dispatch_key_event(controller, ACTION_UP, keyval, keycode, state, wrapper);
+ }
+ 
+ GtkWidget *currently_unmapping = NULL;
+@@ -444,7 +541,7 @@ static void root_changed_cb(WrapperWidget *wrapper, GParamSpec *pspec, gpointer
+ 		currently_unmapping = wrapper->child;
+ 	(*env)->CallVoidMethod(env, wrapper->jobj, root ? handle_cache.view.onAttachedToWindow : handle_cache.view.onDetachedFromWindow);
+ 	if ((*env)->ExceptionCheck(env))
+-		(*env)->ExceptionDescribe(env);
++		atl_report_exception(env);
+ 	if (!root)
+ 		currently_unmapping = NULL;
+ }
+diff --git a/src/api-impl-jni/widgets/WrapperWidget.h b/src/api-impl-jni/widgets/WrapperWidget.h
+index 18cd2b2e..815ae26f 100644
+--- a/src/api-impl-jni/widgets/WrapperWidget.h
++++ b/src/api-impl-jni/widgets/WrapperWidget.h
+@@ -44,5 +44,6 @@ void wrapper_widget_consume_touch_events(WrapperWidget *wrapper);
+ void wrapper_widget_register_invalidation_listener(WrapperWidget *wrapper);
+ 
+ void _setOnTouchListener(JNIEnv *env, jobject this, GtkWidget *widget);
++jobject atl_key_event_new(JNIEnv *env, GtkEventControllerKey *controller, int action, guint keyval, guint keycode, GdkModifierType state);
+ 
+ #endif
+diff --git a/src/api-impl-jni/widgets/android_widget_EditText.c b/src/api-impl-jni/widgets/android_widget_EditText.c
+index 5c29ffa2..4e8092e7 100644
+--- a/src/api-impl-jni/widgets/android_widget_EditText.c
++++ b/src/api-impl-jni/widgets/android_widget_EditText.c
+@@ -2,6 +2,7 @@
+ 
+ #include "../defines.h"
+ #include "../util.h"
++#include "../views/pointer_capture.h"
+ 
+ #include "WrapperWidget.h"
+ 
+@@ -11,6 +12,8 @@ JNIEXPORT jlong JNICALL Java_android_widget_EditText_native_1constructor(JNIEnv
+ {
+ 	GtkWidget *wrapper = g_object_ref(wrapper_widget_new());
+ 	GtkWidget *gtk_text = gtk_text_new();
++	if (atl_hide_cursor_enabled())
++		gtk_widget_set_cursor(gtk_text, atl_blank_cursor());
+ 	wrapper_widget_set_child(WRAPPER_WIDGET(wrapper), gtk_text);
+ 	wrapper_widget_set_jobject(WRAPPER_WIDGET(wrapper), env, this);
+ 	wrapper_widget_register_invalidation_listener(WRAPPER_WIDGET(wrapper));
+@@ -42,11 +45,11 @@ static void changed_cb(GtkEditable *self, jobject listener)
+ 	jmethodID onTextChanged = _METHOD(_CLASS(listener), "onTextChanged", "(Ljava/lang/CharSequence;III)V");
+ 	(*env)->CallVoidMethod(env, listener, onTextChanged, text_obj, 0, 0, strlen(text));
+ 	if ((*env)->ExceptionCheck(env))
+-		(*env)->ExceptionDescribe(env);
++		atl_report_exception(env);
+ 	jmethodID listener_method = _METHOD(_CLASS(listener), "afterTextChanged", "(Landroid/text/Editable;)V");
+ 	(*env)->CallVoidMethod(env, listener, listener_method, text_obj);
+ 	if ((*env)->ExceptionCheck(env))
+-		(*env)->ExceptionDescribe(env);
++		atl_report_exception(env);
+ }
+ 
+ JNIEXPORT void JNICALL Java_android_widget_EditText_native_1addTextChangedListener(JNIEnv *env, jobject this, jlong widget_ptr, jobject listener)
+@@ -84,10 +87,10 @@ static void on_activate(GtkText *gtk_text, struct changed_callback_data *d)
+ {
+ 	JNIEnv *env = get_jni_env();
+ 
+-	jobject key_event = (*env)->NewObject(env, handle_cache.key_event.class, handle_cache.key_event.constructor, (jlong)0, (jlong)0, IME_ACTION_SEARCH, KEYCODE_ENTER, 0, 0);
++	jobject key_event = (*env)->NewObject(env, handle_cache.key_event.class, handle_cache.key_event.constructor, (jlong)0, (jlong)0, IME_ACTION_SEARCH, KEYCODE_ENTER, 0, 0, 0, 0, 0, 0x101 /* SOURCE_KEYBOARD */);
+ 	(*env)->CallBooleanMethod(env, d->listener, d->listener_method, d->this, 0, key_event);
+ 	if ((*env)->ExceptionCheck(env))
+-		(*env)->ExceptionDescribe(env);
++		atl_report_exception(env);
+ }
+ 
+ JNIEXPORT void JNICALL Java_android_widget_EditText_native_1setOnEditorActionListener(JNIEnv *env, jobject this, jlong widget_ptr, jobject listener)
+diff --git a/src/api-impl/android/content/Context.java b/src/api-impl/android/content/Context.java
+index f8f2b392..74b9b140 100644
+--- a/src/api-impl/android/content/Context.java
++++ b/src/api-impl/android/content/Context.java
+@@ -113,6 +113,10 @@ public abstract class Context {
+ 	static {
+ 		sys_config = new Configuration();
+ 		native_updateConfig(sys_config);
++		// a desktop always has a physical keyboard; apps (e.g. Roblox) only take raw key input when they see one
++		sys_config.keyboard = Configuration.KEYBOARD_QWERTY;
++		sys_config.keyboardHidden = Configuration.KEYBOARDHIDDEN_NO;
++		sys_config.hardKeyboardHidden = Configuration.HARDKEYBOARDHIDDEN_NO;
+ 		ATLLoadedApp primary_application = ATLLoadedApp.getPrimaryApplication();
+ 
+ 		ApplicationInfo application_info = primary_application.pkg.applicationInfo;
+@@ -285,7 +289,9 @@ public abstract class Context {
+ 
+ 	public File getCacheDir() {
+ 		if (cache_dir == null) {
+-			cache_dir = new File("/tmp/atl_cache/" + getPackageName());
++			// a launcher can keep the cache somewhere private and persistent instead of the shared /tmp
++			String base = System.getenv("ATL_CACHE_DIR");
++			cache_dir = new File(base != null && !base.isEmpty() ? base : "/tmp/atl_cache", getPackageName());
+ 		}
+ 		if (!cache_dir.exists()) {
+ 			if (!cache_dir.mkdirs()) {
+@@ -603,4 +609,83 @@ public abstract class Context {
+ 	public abstract int getThemeResId();
+ 
+ 	public abstract ATLLoadedApp get_atl_loaded_app();
++
++	public static final int RECEIVER_VISIBLE_TO_INSTANT_APPS = 0x1;
++	public static final int RECEIVER_EXPORTED = 0x2;
++	public static final int RECEIVER_NOT_EXPORTED = 0x4;
++	public static final int DEVICE_ID_DEFAULT = 0;
++
++	public Intent registerReceiver(BroadcastReceiver receiver, IntentFilter filter, int flags) {
++		return registerReceiver(receiver, filter);
++	}
++
++	public Intent registerReceiver(BroadcastReceiver receiver, IntentFilter filter, String broadcastPermission, Handler scheduler, int flags) {
++		return registerReceiver(receiver, filter, broadcastPermission, scheduler);
++	}
++
++	public java.util.concurrent.Executor getMainExecutor() {
++		final Handler handler = new Handler(getMainLooper());
++		return new java.util.concurrent.Executor() {
++			@Override
++			public void execute(Runnable command) {
++				if (!handler.post(command))
++					throw new java.util.concurrent.RejectedExecutionException(handler + " is shutting down");
++			}
++		};
++	}
++
++	public String getOpPackageName() {
++		return getPackageName();
++	}
++
++	public ComponentName startForegroundService(Intent service) {
++		return startService(service);
++	}
++
++	public File getCodeCacheDir() {
++		File dir = new File(getDataDir(), "code_cache");
++		dir.mkdirs();
++		return dir;
++	}
++
++	public boolean deleteFile(String name) {
++		return getFileStreamPath(name).delete();
++	}
++
++	public void sendBroadcast(Intent intent, String receiverPermission, Bundle options) {
++		sendBroadcast(intent);
++	}
++
++	public void startActivities(Intent[] intents) {
++		for (Intent intent : intents)
++			startActivity(intent);
++	}
++
++	public void startActivities(Intent[] intents, Bundle options) {
++		startActivities(intents);
++	}
++
++	public Context createAttributionContext(String attributionTag) {
++		return this;
++	}
++
++	public Context createDeviceContext(int deviceId) {
++		return this;
++	}
++
++	public int getDeviceId() {
++		return DEVICE_ID_DEFAULT;
++	}
++
++	public boolean bindService(Intent service, int flags, java.util.concurrent.Executor executor, ServiceConnection conn) {
++		return bindService(service, conn, flags);
++	}
++
++	public int checkUriPermission(Uri uri, int pid, int uid, int modeFlags) {
++		return pid == android.os.Process.myPid() ? PackageManager.PERMISSION_GRANTED : PackageManager.PERMISSION_DENIED;
++	}
++
++	public int checkCallingOrSelfUriPermission(Uri uri, int modeFlags) {
++		return PackageManager.PERMISSION_GRANTED;
++	}
+ }
+diff --git a/src/api-impl/android/view/Window.java b/src/api-impl/android/view/Window.java
+index 9efeaa4c..a8a5e977 100644
+--- a/src/api-impl/android/view/Window.java
++++ b/src/api-impl/android/view/Window.java
+@@ -29,6 +29,62 @@ public class Window {
+ 		public void onPanelClosed(int featureId, Menu menu);
+ 
+ 		public boolean onMenuOpened(int featureId, Menu menu);
++
++		public default boolean dispatchKeyEvent(KeyEvent event) {
++			return false;
++		}
++
++		public default boolean dispatchKeyShortcutEvent(KeyEvent event) {
++			return false;
++		}
++
++		public default boolean dispatchTouchEvent(MotionEvent event) {
++			return false;
++		}
++
++		public default boolean dispatchTrackballEvent(MotionEvent event) {
++			return false;
++		}
++
++		public default boolean dispatchGenericMotionEvent(MotionEvent event) {
++			return false;
++		}
++
++		public default boolean dispatchPopulateAccessibilityEvent(android.view.accessibility.AccessibilityEvent event) {
++			return false;
++		}
++
++		public default void onWindowAttributesChanged(WindowManager.LayoutParams attrs) {}
++
++		public default void onWindowFocusChanged(boolean hasFocus) {}
++
++		public default void onAttachedToWindow() {}
++
++		public default void onDetachedFromWindow() {}
++
++		public default boolean onSearchRequested() {
++			return false;
++		}
++
++		public default boolean onSearchRequested(SearchEvent searchEvent) {
++			return onSearchRequested();
++		}
++
++		public default ActionMode onWindowStartingActionMode(ActionMode.Callback callback) {
++			return null;
++		}
++
++		public default ActionMode onWindowStartingActionMode(ActionMode.Callback callback, int type) {
++			return null;
++		}
++
++		public default void onActionModeStarted(ActionMode mode) {}
++
++		public default void onActionModeFinished(ActionMode mode) {}
++
++		public default void onProvideKeyboardShortcuts(java.util.List data, Menu menu, int deviceId) {}
++
++		public default void onPointerCaptureChanged(boolean hasCapture) {}
+ 	}
+ 
+ 	public static interface OnFrameMetricsAvailableListener {}
+@@ -73,6 +129,12 @@ public class Window {
+ 		decorView.addView(view);
+ 	}
+ 
++	/* the focused view already got the key through GTK; this lets the decor view see it as on Android */
++	public boolean superDispatchKeyEvent(KeyEvent event) {
++		View decor = getDecorView();
++		return decor != null && decor.dispatchKeyEvent(event);
++	}
++
+ 	public View getDecorView() {
+ 		return decorView;
+ 	}
+@@ -206,4 +268,10 @@ public class Window {
+ 	private static native void set_jobject(long ptr, Window obj);
+ 	private native void remove_gtk_background(long native_window);
+ 	private native void set_screen_brightness(float brightness);
++
++	public android.os.Bundle saveHierarchyState() {
++		return new android.os.Bundle();
++	}
++
++	public void restoreHierarchyState(android.os.Bundle savedInstanceState) {}
+ }

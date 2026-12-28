@@ -1,0 +1,310 @@
+diff --git a/src/api-impl-jni/widgets/android_webkit_WebView.c b/src/api-impl-jni/widgets/android_webkit_WebView.c
+index ebcf342..bd40e57 100644
+--- a/src/api-impl-jni/widgets/android_webkit_WebView.c
++++ b/src/api-impl-jni/widgets/android_webkit_WebView.c
+@@ -23,7 +23,15 @@ static void asset_uri_scheme_request_cb(WebKitURISchemeRequest *request, gpointe
+ 	WrapperWidget *wrapper = WRAPPER_WIDGET(gtk_widget_get_parent(GTK_WIDGET(webkit_uri_scheme_request_get_web_view(request))));
+ 	jobject asset_manager_obj = (*env)->CallObjectMethod(env, wrapper->jobj, handle_cache.webview.internalGetAssetManager);
+ 	struct AssetManager *asset_manager = _PTR(_GET_LONG_FIELD(asset_manager_obj, "mObject"));
++	AssetManager_lock(asset_manager);
+ 	struct Asset *asset = AssetManager_openNonAsset(asset_manager, path, ACCESS_STREAMING);
++	AssetManager_unlock(asset_manager);
++	if (!asset) {
++		GError *error = g_error_new(G_IO_ERROR, G_IO_ERROR_NOT_FOUND, "no asset %s", path);
++		webkit_uri_scheme_request_finish_error(request, error);
++		g_error_free(error);
++		return;
++	}
+ 	GInputStream *stream = asset_input_stream_new(asset);
+ 	webkit_uri_scheme_request_finish(request, stream, Asset_getLength(asset), NULL);
+ 	g_object_unref(stream);
+@@ -34,6 +42,257 @@ static void web_view_load_changed(WebKitWebView *web_view, WebKitLoadEvent load_
+ 	WrapperWidget *wrapper = WRAPPER_WIDGET(gtk_widget_get_parent(GTK_WIDGET(web_view)));
+ 	JNIEnv *env = get_jni_env();
+ 	(*env)->CallVoidMethod(env, wrapper->jobj, handle_cache.webview.internalLoadChanged, load_event, _JSTRING(webkit_web_view_get_uri(web_view)));
++	if ((*env)->ExceptionCheck(env))
++		atl_report_exception(env);
++}
++
++/* Android's WebViewClient error codes for what WebKit reports */
++static int android_load_error(GError *error)
++{
++	if (error->domain == WEBKIT_NETWORK_ERROR) {
++		switch (error->code) {
++			case WEBKIT_NETWORK_ERROR_UNKNOWN_PROTOCOL:
++				return -10; // ERROR_UNSUPPORTED_SCHEME
++			case WEBKIT_NETWORK_ERROR_FILE_DOES_NOT_EXIST:
++				return -14; // ERROR_FILE_NOT_FOUND
++			default:
++				return -6; // ERROR_CONNECT
++		}
++	}
++	if (error->domain == G_RESOLVER_ERROR)
++		return -2; // ERROR_HOST_LOOKUP
++	if (error->domain == G_TLS_ERROR)
++		return -11; // ERROR_FAILED_SSL_HANDSHAKE
++	if (error->domain == G_IO_ERROR && error->code == G_IO_ERROR_TIMED_OUT)
++		return -8; // ERROR_TIMEOUT
++	return -1; // ERROR_UNKNOWN
++}
++
++static gboolean web_view_load_failed(WebKitWebView *web_view, WebKitLoadEvent load_event, gchar *failing_uri, GError *error, gpointer user_data)
++{
++	// a navigation the app took over, or a newer load replacing this one: Android reports neither
++	if (g_error_matches(error, WEBKIT_NETWORK_ERROR, WEBKIT_NETWORK_ERROR_CANCELLED) ||
++	    g_error_matches(error, WEBKIT_POLICY_ERROR, WEBKIT_POLICY_ERROR_FRAME_LOAD_INTERRUPTED_BY_POLICY_CHANGE))
++		return FALSE;
++	WrapperWidget *wrapper = WRAPPER_WIDGET(gtk_widget_get_parent(GTK_WIDGET(web_view)));
++	JNIEnv *env = get_jni_env();
++	(*env)->CallVoidMethod(env, wrapper->jobj, handle_cache.webview.internalLoadFailed, _JSTRING(failing_uri),
++	                       android_load_error(error), _JSTRING(error->message));
++	if ((*env)->ExceptionCheck(env))
++		atl_report_exception(env);
++	return FALSE; // WebKit still shows its own error page, like Chromium does under Android's
++}
++
++/* addJavascriptInterface: the page gets a stub object whose methods call
++ * prompt() with this prefix and a JSON request. WebKit blocks the page until
++ * the script-dialog handler answers, which gives Android's synchronous
++ * semantics including return values. */
++#define JS_BRIDGE_PREFIX "__atl_jsbridge__"
++
++static gboolean on_script_dialog(WebKitWebView *web_view, WebKitScriptDialog *dialog, gpointer user_data)
++{
++	if (webkit_script_dialog_get_dialog_type(dialog) != WEBKIT_SCRIPT_DIALOG_PROMPT)
++		return FALSE;
++	const char *message = webkit_script_dialog_get_message(dialog);
++	if (!g_str_has_prefix(message, JS_BRIDGE_PREFIX))
++		return FALSE;
++
++	WrapperWidget *wrapper = WRAPPER_WIDGET(gtk_widget_get_parent(GTK_WIDGET(web_view)));
++	JNIEnv *env = get_jni_env();
++	jstring request = _JSTRING(message + strlen(JS_BRIDGE_PREFIX));
++	jstring reply = (*env)->CallObjectMethod(env, wrapper->jobj, handle_cache.webview.internalCallJavascriptInterface, request);
++	if ((*env)->ExceptionCheck(env))
++		atl_report_exception(env);
++	if (reply) {
++		const char *reply_str = _CSTRING(reply);
++		webkit_script_dialog_prompt_set_text(dialog, reply_str);
++		(*env)->ReleaseStringUTFChars(env, reply, reply_str);
++		(*env)->DeleteLocalRef(env, reply);
++	} else {
++		webkit_script_dialog_prompt_set_text(dialog, "{}");
++	}
++	(*env)->DeleteLocalRef(env, request);
++	return TRUE;
++}
++
++JNIEXPORT void JNICALL Java_android_webkit_WebView_native_1addJavascriptInterface(JNIEnv *env, jobject this, jlong widget_ptr, jstring name, jobjectArray methods)
++{
++	if (!getenv("ATL_UGLY_ENABLE_WEBVIEW"))
++		return;
++
++	WebKitWebView *webview = _PTR(widget_ptr);
++	const char *name_str = _CSTRING(name);
++	GString *source = g_string_new("(function(){"
++	                               "function call(o,m,a){"
++	                               "var r=window.prompt('" JS_BRIDGE_PREFIX "'+JSON.stringify({o:o,m:m,a:Array.prototype.slice.call(a)}),'');"
++	                               "if(r===null)return undefined;"
++	                               "try{return JSON.parse(r).r;}catch(e){return undefined;}"
++	                               "}"
++	                               "var o={};");
++	jsize count = (*env)->GetArrayLength(env, methods);
++	for (jsize i = 0; i < count; i++) {
++		jstring method = (*env)->GetObjectArrayElement(env, methods, i);
++		const char *method_str = _CSTRING(method);
++		g_string_append_printf(source, "o[\"%s\"]=function(){return call(\"%s\",\"%s\",arguments);};", method_str, name_str, method_str);
++		(*env)->ReleaseStringUTFChars(env, method, method_str);
++		(*env)->DeleteLocalRef(env, method);
++	}
++	g_string_append_printf(source, "window[\"%s\"]=o;})();", name_str);
++	(*env)->ReleaseStringUTFChars(env, name, name_str);
++
++	WebKitUserScript *script = webkit_user_script_new(source->str, WEBKIT_USER_CONTENT_INJECT_ALL_FRAMES,
++	                                                  WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_START, NULL, NULL);
++	webkit_user_content_manager_add_script(webkit_web_view_get_user_content_manager(webview), script);
++	webkit_user_script_unref(script);
++	/* also define it on the page that is already loaded */
++	webkit_web_view_evaluate_javascript(webview, source->str, -1, NULL, NULL, NULL, NULL, NULL);
++	g_string_free(source, TRUE);
++}
++
++struct evaluate_data {
++	jobject web_view;
++	jobject callback;
++};
++
++static void evaluate_javascript_done(GObject *source, GAsyncResult *result, gpointer user_data)
++{
++	struct evaluate_data *data = user_data;
++	JNIEnv *env = get_jni_env();
++	JSCValue *value = webkit_web_view_evaluate_javascript_finish(WEBKIT_WEB_VIEW(source), result, NULL);
++	char *json = value ? jsc_value_to_json(value, 0) : NULL;
++	if (value)
++		g_object_unref(value);
++	if (data->callback) {
++		/* like Android, report undefined and errors as the JSON value null */
++		(*env)->CallVoidMethod(env, data->web_view, handle_cache.webview.internalDeliverJavascriptResult, data->callback, _JSTRING(json ? json : "null"));
++		if ((*env)->ExceptionCheck(env))
++			atl_report_exception(env);
++		(*env)->DeleteGlobalRef(env, data->callback);
++	}
++	(*env)->DeleteGlobalRef(env, data->web_view);
++	g_free(json);
++	g_free(data);
++}
++
++JNIEXPORT void JNICALL Java_android_webkit_WebView_native_1evaluateJavascript(JNIEnv *env, jobject this, jlong widget_ptr, jstring script, jobject callback)
++{
++	if (!getenv("ATL_UGLY_ENABLE_WEBVIEW")) {
++		if (callback)
++			(*env)->CallVoidMethod(env, this, handle_cache.webview.internalDeliverJavascriptResult, callback, _JSTRING("null"));
++		return;
++	}
++
++	WebKitWebView *webview = _PTR(widget_ptr);
++	struct evaluate_data *data = g_new0(struct evaluate_data, 1);
++	data->web_view = _REF(this);
++	data->callback = callback ? _REF(callback) : NULL;
++	const char *script_str = _CSTRING(script);
++	webkit_web_view_evaluate_javascript(webview, script_str, -1, NULL, NULL, NULL, evaluate_javascript_done, data);
++	(*env)->ReleaseStringUTFChars(env, script, script_str);
++}
++
++static const char *default_user_agent(void)
++{
++	static WebKitSettings *defaults;
++	if (!defaults)
++		defaults = webkit_settings_new();
++	return webkit_settings_get_user_agent(defaults);
++}
++
++JNIEXPORT jstring JNICALL Java_android_webkit_WebView_native_1getDefaultUserAgent(JNIEnv *env, jclass klass)
++{
++	return _JSTRING(default_user_agent());
++}
++
++JNIEXPORT void JNICALL Java_android_webkit_WebView_native_1setUserAgent(JNIEnv *env, jobject this, jlong widget_ptr, jstring user_agent)
++{
++	if (!getenv("ATL_UGLY_ENABLE_WEBVIEW"))
++		return;
++	WebKitSettings *settings = webkit_web_view_get_settings(WEBKIT_WEB_VIEW(_PTR(widget_ptr)));
++	if (!user_agent) {
++		webkit_settings_set_user_agent(settings, NULL);
++		return;
++	}
++	const char *user_agent_str = _CSTRING(user_agent);
++	webkit_settings_set_user_agent(settings, user_agent_str);
++	(*env)->ReleaseStringUTFChars(env, user_agent, user_agent_str);
++}
++
++JNIEXPORT jstring JNICALL Java_android_webkit_WebView_native_1getUserAgent(JNIEnv *env, jobject this, jlong widget_ptr)
++{
++	if (!getenv("ATL_UGLY_ENABLE_WEBVIEW"))
++		return _JSTRING(default_user_agent());
++	WebKitSettings *settings = webkit_web_view_get_settings(WEBKIT_WEB_VIEW(_PTR(widget_ptr)));
++	return _JSTRING(webkit_settings_get_user_agent(settings));
++}
++
++JNIEXPORT void JNICALL Java_android_webkit_WebView_native_1setJavaScriptEnabled(JNIEnv *env, jobject this, jlong widget_ptr, jboolean enabled)
++{
++	if (!getenv("ATL_UGLY_ENABLE_WEBVIEW"))
++		return;
++	webkit_settings_set_enable_javascript(webkit_web_view_get_settings(WEBKIT_WEB_VIEW(_PTR(widget_ptr))), enabled);
++}
++
++/* navigation state; without ATL_UGLY_ENABLE_WEBVIEW there is no page, so nothing to navigate */
++#define WEB_VIEW_OR_RETURN(widget_ptr, ret)       \
++	if (!getenv("ATL_UGLY_ENABLE_WEBVIEW"))    \
++		return ret;                        \
++	WebKitWebView *webview = _PTR(widget_ptr);
++
++JNIEXPORT void JNICALL Java_android_webkit_WebView_native_1stopLoading(JNIEnv *env, jobject this, jlong widget_ptr)
++{
++	WEB_VIEW_OR_RETURN(widget_ptr, );
++	webkit_web_view_stop_loading(webview);
++}
++
++JNIEXPORT jboolean JNICALL Java_android_webkit_WebView_native_1canGoBack(JNIEnv *env, jobject this, jlong widget_ptr)
++{
++	WEB_VIEW_OR_RETURN(widget_ptr, false);
++	return webkit_web_view_can_go_back(webview);
++}
++
++JNIEXPORT void JNICALL Java_android_webkit_WebView_native_1goBack(JNIEnv *env, jobject this, jlong widget_ptr)
++{
++	WEB_VIEW_OR_RETURN(widget_ptr, );
++	webkit_web_view_go_back(webview);
++}
++
++JNIEXPORT jboolean JNICALL Java_android_webkit_WebView_native_1canGoForward(JNIEnv *env, jobject this, jlong widget_ptr)
++{
++	WEB_VIEW_OR_RETURN(widget_ptr, false);
++	return webkit_web_view_can_go_forward(webview);
++}
++
++JNIEXPORT void JNICALL Java_android_webkit_WebView_native_1goForward(JNIEnv *env, jobject this, jlong widget_ptr)
++{
++	WEB_VIEW_OR_RETURN(widget_ptr, );
++	webkit_web_view_go_forward(webview);
++}
++
++JNIEXPORT void JNICALL Java_android_webkit_WebView_native_1reload(JNIEnv *env, jobject this, jlong widget_ptr)
++{
++	WEB_VIEW_OR_RETURN(widget_ptr, );
++	webkit_web_view_reload(webview);
++}
++
++JNIEXPORT jstring JNICALL Java_android_webkit_WebView_native_1getUrl(JNIEnv *env, jobject this, jlong widget_ptr)
++{
++	WEB_VIEW_OR_RETURN(widget_ptr, NULL);
++	const char *uri = webkit_web_view_get_uri(webview);
++	return uri ? _JSTRING(uri) : NULL;
++}
++
++JNIEXPORT jstring JNICALL Java_android_webkit_WebView_native_1getTitle(JNIEnv *env, jobject this, jlong widget_ptr)
++{
++	WEB_VIEW_OR_RETURN(widget_ptr, NULL);
++	const char *title = webkit_web_view_get_title(webview);
++	return title ? _JSTRING(title) : NULL;
++}
++
++JNIEXPORT jint JNICALL Java_android_webkit_WebView_native_1getProgress(JNIEnv *env, jobject this, jlong widget_ptr)
++{
++	WEB_VIEW_OR_RETURN(widget_ptr, 100);
++	return (jint)(webkit_web_view_get_estimated_load_progress(webview) * 100);
+ }
+ 
+ static gboolean decide_policy(WebKitWebView *web_view, WebKitPolicyDecision *decision, WebKitPolicyDecisionType type, WrapperWidget *wrapper)
+@@ -43,9 +302,16 @@ static gboolean decide_policy(WebKitWebView *web_view, WebKitPolicyDecision *dec
+ 		WebKitNavigationAction *action = webkit_navigation_policy_decision_get_navigation_action(nav);
+ 		WebKitURIRequest *request = webkit_navigation_action_get_request(action);
+ 		const gchar *uri = webkit_uri_request_get_uri(request);
++		const gchar *method = webkit_uri_request_get_http_method(request);
+ 
+ 		JNIEnv *env = get_jni_env();
+-		jboolean result = (*env)->CallBooleanMethod(env, wrapper->jobj, handle_cache.webview.internalShouldOverrideUrlLoading, _JSTRING(uri));
++		jboolean result = (*env)->CallBooleanMethod(env, wrapper->jobj, handle_cache.webview.internalShouldOverrideUrlLoading, _JSTRING(uri),
++		                                            webkit_navigation_action_is_redirect(action), webkit_navigation_action_is_user_gesture(action),
++		                                            method ? _JSTRING(method) : NULL);
++		if ((*env)->ExceptionCheck(env)) {
++			atl_report_exception(env);
++			result = JNI_FALSE;
++		}
+ 		if (result)
+ 			webkit_policy_decision_ignore(decision);
+ 		else
+@@ -68,10 +334,13 @@ JNIEXPORT jlong JNICALL Java_android_webkit_WebView_native_1constructor(JNIEnv *
+ 	GtkWidget *wrapper = g_object_ref(wrapper_widget_new());
+ 	GtkWidget *webview = webkit_web_view_new();
+ 	wrapper_widget_set_child(WRAPPER_WIDGET(wrapper), webview);
++	gtk_widget_set_cursor_from_name(webview, "default");
+ 	wrapper_widget_set_jobject(WRAPPER_WIDGET(wrapper), env, this);
+ 	wrapper_widget_register_invalidation_listener(WRAPPER_WIDGET(wrapper));
+ 	webkit_web_context_register_uri_scheme(webkit_web_view_get_context(WEBKIT_WEB_VIEW(webview)), "android-asset", asset_uri_scheme_request_cb, NULL, NULL);
+ 	g_signal_connect(G_OBJECT(webview), "load-changed", G_CALLBACK(web_view_load_changed), NULL);
++	g_signal_connect(G_OBJECT(webview), "load-failed", G_CALLBACK(web_view_load_failed), NULL);
++	g_signal_connect(G_OBJECT(webview), "script-dialog", G_CALLBACK(on_script_dialog), NULL);
+ 	g_signal_connect(webview, "decide-policy", G_CALLBACK(decide_policy), wrapper);
+ 	return _INTPTR(webview);
+ }

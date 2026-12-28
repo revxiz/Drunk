@@ -1,0 +1,349 @@
+diff --git a/src/api-impl-jni/app_quirks/roblox.c b/src/api-impl-jni/app_quirks/roblox.c
+new file mode 100644
+index 00000000..a8523d28
+--- /dev/null
++++ b/src/api-impl-jni/app_quirks/roblox.c
+@@ -0,0 +1,322 @@
++/* Roblox engine (libroblox.so) state that has no Android API. Nothing here changes Roblox's
++ * code: fast flag values are data, and the mouse lock state is read the way Roblox's own
++ * NativeInputInterface.nativeGetMainWindowIsMouseLockedCenter reads it. Every layout is
++ * checked before use, so another Roblox build turns a feature off instead of misbehaving. */
++
++#define _GNU_SOURCE
++
++#include <elf.h>
++#include <gtk/gtk.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++
++#include "roblox.h"
++
++#define RTLD_NOW_BIONIC    2
++#define RTLD_NOLOAD_BIONIC 4
++
++void *bionic_dlopen(const char *filename, int flag);
++void *bionic_dlsym(void *handle, const char *symbol);
++
++extern GtkWindow *window;
++
++static uintptr_t image_base;
++static const Elf64_Phdr *image_phdrs;
++static int image_phnum;
++
++static bool find_image(void)
++{
++	static gint64 last_attempt;
++	if (image_base)
++		return true;
++	gint64 now = g_get_monotonic_time();
++	if (last_attempt && now - last_attempt < G_USEC_PER_SEC)
++		return false;
++	last_attempt = now;
++	FILE *maps = fopen("/proc/self/maps", "re");
++	if (!maps)
++		return false;
++	char line[1024];
++	while (fgets(line, sizeof(line), maps)) {
++		unsigned long start, offset;
++		int path_start = 0;
++		if (sscanf(line, "%lx-%*x %*s %lx %*s %*s %n", &start, &offset, &path_start) < 2 || !path_start)
++			continue;
++		char *path = line + path_start;
++		path[strcspn(path, "\n")] = '\0';
++		if (offset == 0 && g_str_has_suffix(path, "/libroblox.so")) {
++			image_base = start;
++			break;
++		}
++	}
++	fclose(maps);
++	if (!image_base)
++		return false;
++	const Elf64_Ehdr *ehdr = (const Elf64_Ehdr *)image_base;
++	if (memcmp(ehdr->e_ident, ELFMAG, SELFMAG) || ehdr->e_ident[EI_CLASS] != ELFCLASS64 || ehdr->e_machine != EM_X86_64) {
++		image_base = 0;
++		return false;
++	}
++	image_phdrs = (const Elf64_Phdr *)(image_base + ehdr->e_phoff);
++	image_phnum = ehdr->e_phnum;
++	return true;
++}
++
++static const char *find_name_string(const char *name)
++{
++	size_t len = strlen(name);
++	g_autofree char *needle = g_malloc(len + 2);
++	needle[0] = '\0';
++	memcpy(needle + 1, name, len + 1);
++	for (int i = 0; i < image_phnum; i++) {
++		const Elf64_Phdr *ph = &image_phdrs[i];
++		if (ph->p_type != PT_LOAD || (ph->p_flags & PF_W))
++			continue;
++		const char *start = (const char *)(image_base + ph->p_vaddr);
++		const char *found = memmem(start, ph->p_filesz, needle, len + 2);
++		if (found)
++			return found + 1;
++	}
++	return NULL;
++}
++
++static bool is_writable(const void *address)
++{
++	FILE *maps = fopen("/proc/self/maps", "re");
++	if (!maps)
++		return false;
++	char line[1024];
++	bool writable = false;
++	while (fgets(line, sizeof(line), maps)) {
++		unsigned long start, end;
++		char perms[5];
++		if (sscanf(line, "%lx-%lx %4s", &start, &end, perms) == 3 && (uintptr_t)address >= start && (uintptr_t)address < end) {
++			writable = perms[1] == 'w';
++			break;
++		}
++	}
++	fclose(maps);
++	return writable;
++}
++
++/* A fast flag is registered as { value; const char *name; size_t name_length; ... } in
++ * writable data. Read-only tables (relro) also pair names with lengths, so a candidate must be
++ * writable and the only one. */
++static void *find_flag_value(const char *name, int *matches_out)
++{
++	*matches_out = 0;
++	const char *name_string = find_name_string(name);
++	if (!name_string)
++		return NULL;
++	uintptr_t relro_start = 0, relro_end = 0;
++	for (int i = 0; i < image_phnum; i++) {
++		if (image_phdrs[i].p_type == PT_GNU_RELRO) {
++			relro_start = image_base + image_phdrs[i].p_vaddr;
++			relro_end = relro_start + image_phdrs[i].p_memsz;
++		}
++	}
++	void *found = NULL;
++	int matches = 0;
++	for (int i = 0; i < image_phnum; i++) {
++		const Elf64_Phdr *ph = &image_phdrs[i];
++		if (ph->p_type != PT_LOAD || !(ph->p_flags & PF_W))
++			continue;
++		const uintptr_t *slot = (const uintptr_t *)((image_base + ph->p_vaddr + 15) & ~(uintptr_t)7);
++		const uintptr_t *end = (const uintptr_t *)(image_base + ph->p_vaddr + ph->p_memsz) - 1;
++		for (; slot < end; slot++) {
++			if (slot[0] != (uintptr_t)name_string || slot[1] != strlen(name))
++				continue;
++			if ((uintptr_t)(slot - 1) >= relro_start && (uintptr_t)(slot - 1) < relro_end)
++				continue;
++			found = (void *)(slot - 1);
++			matches++;
++		}
++	}
++	*matches_out = matches;
++	return matches == 1 && is_writable(found) ? found : NULL;
++}
++
++struct flag_override {
++	char *name;
++	char *value;
++	void *address;
++	int lookups;
++	bool missing;
++};
++
++static GPtrArray *flag_overrides;
++
++static int display_refresh_rate(void)
++{
++	GdkSurface *surface = window ? gtk_native_get_surface(GTK_NATIVE(window)) : NULL;
++	GdkMonitor *monitor = surface ? gdk_display_get_monitor_at_surface(gdk_surface_get_display(surface), surface) : NULL;
++	int mhz = monitor ? gdk_monitor_get_refresh_rate(monitor) : 0;
++	return mhz > 0 ? (mhz + 500) / 1000 : 60;
++}
++
++static void apply_flag_override(struct flag_override *flag)
++{
++	if (flag->missing)
++		return;
++	int matches;
++	if (!flag->address && !(flag->address = find_flag_value(flag->name, &matches))) {
++		/* the library is mapped before its static constructors register the flags */
++		if (matches > 0 || ++flag->lookups == 30) {
++			fprintf(stderr, "ATL: Roblox flag %s not found in this build (%d candidates), left alone\n", flag->name, matches);
++			flag->missing = true;
++		}
++		return;
++	}
++	if (!strcmp(flag->value, "true") || !strcmp(flag->value, "false")) {
++		*(volatile uint8_t *)flag->address = !strcmp(flag->value, "true");
++		return;
++	}
++	char *end;
++	long number = !strcmp(flag->value, "display") ? display_refresh_rate() : strtol(flag->value, &end, 10);
++	if (strcmp(flag->value, "display") && (*end || end == flag->value)) {
++		fprintf(stderr, "ATL: Roblox flag %s: unsupported value '%s' (only integers, true, false and display)\n", flag->name, flag->value);
++		flag->missing = true;
++		return;
++	}
++	if (*(volatile int32_t *)flag->address != (int32_t)number)
++		fprintf(stderr, "ATL: Roblox flag %s = %ld\n", flag->name, number);
++	*(volatile int32_t *)flag->address = (int32_t)number;
++}
++
++/* Roblox fetches flags at startup and again later; anything it writes over is put back. */
++static gboolean apply_flag_overrides(gpointer user_data)
++{
++	if (!find_image())
++		return G_SOURCE_CONTINUE;
++	for (guint i = 0; i < flag_overrides->len; i++)
++		apply_flag_override(g_ptr_array_index(flag_overrides, i));
++	return G_SOURCE_CONTINUE;
++}
++
++static void free_flag_override(gpointer data)
++{
++	struct flag_override *flag = data;
++	g_free(flag->name);
++	g_free(flag->value);
++	g_free(flag);
++}
++
++void roblox_quirks_start(void)
++{
++	const char *list = getenv("ATL_ROBLOX_FFLAGS");
++	if (!list || !*list || flag_overrides)
++		return;
++	flag_overrides = g_ptr_array_new_with_free_func(free_flag_override);
++	g_auto(GStrv) items = g_strsplit(list, ",", -1);
++	for (char **item = items; *item; item++) {
++		char *equals = strchr(*item, '=');
++		if (!equals || equals == *item)
++			continue;
++		struct flag_override *flag = g_new0(struct flag_override, 1);
++		flag->name = g_strstrip(g_strndup(*item, equals - *item));
++		flag->value = g_strstrip(g_strdup(equals + 1));
++		g_ptr_array_add(flag_overrides, flag);
++	}
++	g_timeout_add_seconds(1, apply_flag_overrides, NULL);
++}
++
++static const uint8_t *match(const uint8_t *code, const char *pattern, uint32_t *captures)
++{
++	/* pattern: hex bytes, "??" a wildcard byte, "<4" a captured 32-bit value, "<1" a captured byte */
++	int n = 0;
++	for (const char *p = pattern; *p;) {
++		if (*p == ' ') {
++			p++;
++		} else if (p[0] == '<') {
++			int size = p[1] - '0';
++			uint32_t value = 0;
++			memcpy(&value, code, size);
++			captures[n++] = value;
++			code += size;
++			p += 2;
++		} else if (p[0] == '?' && p[1] == '?') {
++			code++;
++			p += 2;
++		} else {
++			unsigned int byte;
++			if (sscanf(p, "%2x", &byte) != 1 || *code != byte)
++				return NULL;
++			code++;
++			p += 2;
++		}
++	}
++	return code;
++}
++
++static struct {
++	bool resolved;
++	void *(*context)(int);
++	void (*lock)(void *, int);
++	void (*unlock)(void *, int);
++	int context_id;
++	uint32_t mutex_offset;
++	uint32_t window_offset;
++	uint32_t mode_offset;
++} mouse_lock;
++
++static void resolve_mouse_lock(void)
++{
++	mouse_lock.resolved = true;
++	void *handle = bionic_dlopen("libroblox.so", RTLD_NOW_BIONIC | RTLD_NOLOAD_BIONIC);
++	const uint8_t *jni = handle ? bionic_dlsym(handle, "Java_com_roblox_engine_jni_NativeInputInterface_nativeGetMainWindowIsMouseLockedCenter") : NULL;
++	if (!jni)
++		return;
++	uint32_t c[6];
++	const uint8_t *p = NULL;
++	for (int i = 0; i < 48 && !p; i++)
++		p = match(jni + i, "bf <4 e8 <4 48 89 c7 e8 <4", c);
++	if (!p)
++		return;
++	const uint8_t *context = jni + (p - jni) - 8 + (int32_t)c[1];
++	const uint8_t *is_locked = p + (int32_t)c[2];
++	int context_id = c[0];
++	const uint8_t *q = match(is_locked, "55 48 89 e5 41 56 53 49 89 fe 48 8d 5f <1 be 01 00 00 00 48 89 df e8 <4", c);
++	if (!q)
++		return;
++	uint32_t mutex_offset = c[0];
++	const uint8_t *lock = q + (int32_t)c[1];
++	const uint8_t *r = match(q, "49 8b 86 <4 44 8b b0 <4 be 01 00 00 00 48 89 df e8 <4 41 83 fe 01 0f 94 c0", c);
++	if (!r)
++		return;
++	mouse_lock.context = (void *(*)(int))context;
++	mouse_lock.lock = (void (*)(void *, int))lock;
++	mouse_lock.unlock = (void (*)(void *, int))(r - 7 + (int32_t)c[2]);
++	mouse_lock.context_id = context_id;
++	mouse_lock.mutex_offset = mutex_offset;
++	mouse_lock.window_offset = c[0];
++	mouse_lock.mode_offset = c[1];
++}
++
++enum roblox_mouse_behavior roblox_mouse_behavior(void)
++{
++	if (!mouse_lock.resolved) {
++		if (!find_image())
++			return ROBLOX_MOUSE_UNKNOWN;
++		resolve_mouse_lock();
++		if (!mouse_lock.context)
++			fprintf(stderr, "ATL: Roblox mouse lock state not recognised in this build, right-drag won't lock the pointer\n");
++	}
++	if (!mouse_lock.context)
++		return ROBLOX_MOUSE_UNKNOWN;
++	char *context = mouse_lock.context(mouse_lock.context_id);
++	mouse_lock.lock(context + mouse_lock.mutex_offset, 1);
++	char *main_window = *(char **)(context + mouse_lock.window_offset);
++	int mode = *(int *)(main_window + mouse_lock.mode_offset);
++	mouse_lock.unlock(context + mouse_lock.mutex_offset, 1);
++	return mode;
++}
++
++/* Roblox passes MotionEvent.getActionButton() - 1 to its engine, which takes 0, 1 and 2 for the
++ * left, right and middle buttons and drops anything else: Android's BUTTON_TERTIARY (4) arrives as 3
++ * and no game ever sees the middle button. Reported to Roblox as 3, it arrives as MouseButton3. */
++int roblox_action_button(int button)
++{
++	return button == 4 && find_image() ? 3 : button;
++}
+diff --git a/src/api-impl-jni/app_quirks/roblox.h b/src/api-impl-jni/app_quirks/roblox.h
+new file mode 100644
+index 00000000..221558d2
+--- /dev/null
++++ b/src/api-impl-jni/app_quirks/roblox.h
+@@ -0,0 +1,15 @@
++#ifndef APP_QUIRKS_ROBLOX_H
++#define APP_QUIRKS_ROBLOX_H
++
++enum roblox_mouse_behavior {
++	ROBLOX_MOUSE_UNKNOWN = -1,
++	ROBLOX_MOUSE_DEFAULT = 0,
++	ROBLOX_MOUSE_LOCK_CENTER = 1,
++	ROBLOX_MOUSE_LOCK_CURRENT_POSITION = 2,
++};
++
++void roblox_quirks_start(void);
++enum roblox_mouse_behavior roblox_mouse_behavior(void);
++int roblox_action_button(int button);
++
++#endif

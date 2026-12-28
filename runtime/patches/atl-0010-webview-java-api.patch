@@ -1,0 +1,492 @@
+diff --git a/src/api-impl/android/webkit/WebChromeClient.java b/src/api-impl/android/webkit/WebChromeClient.java
+index 364d0104..2d4d55bb 100644
+--- a/src/api-impl/android/webkit/WebChromeClient.java
++++ b/src/api-impl/android/webkit/WebChromeClient.java
+@@ -1,4 +1,106 @@
+ package android.webkit;
+ 
++import android.graphics.Bitmap;
++import android.net.Uri;
++import android.os.Message;
++import android.view.View;
++
+ public class WebChromeClient {
++
++	public interface CustomViewCallback {
++		void onCustomViewHidden();
++	}
++
++	public static abstract class FileChooserParams {
++		public static final int MODE_OPEN = 0;
++		public static final int MODE_OPEN_MULTIPLE = 1;
++		public static final int MODE_SAVE = 3;
++
++		public static Uri[] parseResult(int resultCode, android.content.Intent data) {
++			return null;
++		}
++
++		public abstract int getMode();
++
++		public abstract String[] getAcceptTypes();
++
++		public abstract boolean isCaptureEnabled();
++
++		public abstract CharSequence getTitle();
++
++		public abstract String getFilenameHint();
++
++		public abstract android.content.Intent createIntent();
++	}
++
++	public void onProgressChanged(WebView view, int newProgress) {}
++
++	public void onReceivedTitle(WebView view, String title) {}
++
++	public void onReceivedIcon(WebView view, Bitmap icon) {}
++
++	public void onReceivedTouchIconUrl(WebView view, String url, boolean precomposed) {}
++
++	public void onShowCustomView(View view, CustomViewCallback callback) {}
++
++	public void onHideCustomView() {}
++
++	public boolean onCreateWindow(WebView view, boolean isDialog, boolean isUserGesture, Message resultMsg) {
++		return false;
++	}
++
++	public void onRequestFocus(WebView view) {}
++
++	public void onCloseWindow(WebView window) {}
++
++	public boolean onJsAlert(WebView view, String url, String message, JsResult result) {
++		return false;
++	}
++
++	public boolean onJsConfirm(WebView view, String url, String message, JsResult result) {
++		return false;
++	}
++
++	public boolean onJsPrompt(WebView view, String url, String message, String defaultValue, JsPromptResult result) {
++		return false;
++	}
++
++	public boolean onJsBeforeUnload(WebView view, String url, String message, JsResult result) {
++		return false;
++	}
++
++	public void onGeolocationPermissionsShowPrompt(String origin, GeolocationPermissions.Callback callback) {}
++
++	public void onGeolocationPermissionsHidePrompt() {}
++
++	public void onPermissionRequest(PermissionRequest request) {
++		request.deny();
++	}
++
++	public void onPermissionRequestCanceled(PermissionRequest request) {}
++
++	public boolean onJsTimeout() {
++		return true;
++	}
++
++	public void onConsoleMessage(String message, int lineNumber, String sourceID) {}
++
++	public boolean onConsoleMessage(ConsoleMessage consoleMessage) {
++		onConsoleMessage(consoleMessage.message(), consoleMessage.lineNumber(), consoleMessage.sourceId());
++		return false;
++	}
++
++	public Bitmap getDefaultVideoPoster() {
++		return null;
++	}
++
++	public View getVideoLoadingProgressView() {
++		return null;
++	}
++
++	public void getVisitedHistory(ValueCallback<String[]> callback) {}
++
++	public boolean onShowFileChooser(WebView webView, ValueCallback<Uri[]> filePathCallback, FileChooserParams fileChooserParams) {
++		return false;
++	}
+ }
+diff --git a/src/api-impl/android/webkit/WebSettings.java b/src/api-impl/android/webkit/WebSettings.java
+index 395b2c03..1c90ffd7 100644
+--- a/src/api-impl/android/webkit/WebSettings.java
++++ b/src/api-impl/android/webkit/WebSettings.java
+@@ -2,6 +2,17 @@ package android.webkit;
+ 
+ public class WebSettings {
+ 
++	private final WebView web_view;
++	private String user_agent;
++
++	public WebSettings() {
++		this(null);
++	}
++
++	WebSettings(WebView webView) {
++		web_view = webView;
++	}
++
+ 	public static enum LayoutAlgorithm {
+ 		NORMAL,
+ 		NARROW_COLUMNS,
+@@ -12,18 +23,27 @@ public class WebSettings {
+ 	}
+ 
+ 	public static String getDefaultUserAgent(android.content.Context context) {
+-		return "GDPR VIOLATION";
++		return WebView.native_getDefaultUserAgent();
+ 	}
+ 
+ 	public String getUserAgentString() {
+-		return "GDPR VIOLATION";
++		if (web_view != null)
++			return web_view.native_getUserAgent(web_view.internalGetWidget());
++		return user_agent != null ? user_agent : getDefaultUserAgent(null);
+ 	}
+ 
+-	public void setUserAgentString(String userAgentString) {}
++	public void setUserAgentString(String userAgentString) {
++		user_agent = userAgentString;
++		if (web_view != null)
++			web_view.native_setUserAgent(web_view.internalGetWidget(), userAgentString);
++	}
+ 
+ 	public void setSupportMultipleWindows(boolean supportMultipleWindows) {}
+ 
+-	public void setJavaScriptEnabled(boolean javaScriptEnabled) {}
++	public void setJavaScriptEnabled(boolean javaScriptEnabled) {
++		if (web_view != null)
++			web_view.native_setJavaScriptEnabled(web_view.internalGetWidget(), javaScriptEnabled);
++	}
+ 
+ 	public void setSavePassword(boolean savePassword) {}
+ 
+diff --git a/src/api-impl/android/webkit/WebView.java b/src/api-impl/android/webkit/WebView.java
+index b448bd2a..0d5c242d 100644
+--- a/src/api-impl/android/webkit/WebView.java
++++ b/src/api-impl/android/webkit/WebView.java
+@@ -4,11 +4,38 @@ import android.content.Context;
+ import android.content.res.AssetManager;
+ import android.util.AttributeSet;
+ import android.util.Base64;
++import android.util.Slog;
+ import android.view.ViewGroup;
++import java.lang.reflect.Method;
++import java.net.URI;
++import java.util.ArrayList;
++import java.util.HashMap;
++import java.util.List;
++import org.json.JSONArray;
++import org.json.JSONException;
++import org.json.JSONObject;
+ 
+ public class WebView extends ViewGroup {
++	private static final String TAG = "WebView";
+ 
+ 	private WebViewClient webViewClient;
++	private WebChromeClient webChromeClient;
++	private WebSettings settings;
++	private final HashMap<String, Object> javascript_interfaces = new HashMap<>();
++
++	/* for logs: scheme://host/path, never the query, fragment or inline data */
++	static String describeUrl(String url) {
++		if (url == null)
++			return "null";
++		try {
++			URI uri = new URI(url);
++			if (uri.getScheme() == null || uri.isOpaque())
++				return uri.getScheme() + ":<" + url.length() + " chars>";
++			return uri.getScheme() + "://" + uri.getHost() + (uri.getRawPath() != null ? uri.getRawPath() : "");
++		} catch (Exception e) {
++			return "<unparsable url>";
++		}
++	}
+ 
+ 	public WebView(Context context) {
+ 		this(context, null);
+@@ -23,7 +50,9 @@ public class WebView extends ViewGroup {
+ 	}
+ 
+ 	public WebSettings getSettings() {
+-		return new WebSettings();
++		if (settings == null)
++			settings = new WebSettings(this);
++		return settings;
+ 	}
+ 
+ 	public void setDownloadListener(DownloadListener downloadListener) {}
+@@ -36,36 +65,152 @@ public class WebView extends ViewGroup {
+ 
+ 	// to be used by native code
+ 	void internalLoadChanged(int loadState, String url) {
+-		if (loadState == /*WEBKIT_LOAD_STARTED*/ 0 && webViewClient != null) {
+-			webViewClient.onPageStarted(this, url);
+-		} else if (loadState == /*WEBKIT_LOAD_FINISHED*/ 3 && webViewClient != null) {
+-			webViewClient.onPageFinished(this, url);
++		Slog.i(TAG, "load state " + loadState + ": " + describeUrl(url));
++		if (loadState == /*WEBKIT_LOAD_STARTED*/ 0) {
++			if (webViewClient != null)
++				webViewClient.onPageStarted(this, url, null);
++			if (webChromeClient != null)
++				webChromeClient.onProgressChanged(this, 0);
++		} else if (loadState == /*WEBKIT_LOAD_FINISHED*/ 3) {
++			if (webViewClient != null)
++				webViewClient.onPageFinished(this, url);
++			if (webChromeClient != null)
++				webChromeClient.onProgressChanged(this, 100);
++		}
++	}
++
++	// to be used by native code: a JavaScript call into an object from addJavascriptInterface.
++	// Takes {"o": name, "m": method, "a": [args]} and returns {"r": result} (or {} for no value).
++	String internalCallJavascriptInterface(String request) {
++		try {
++			JSONObject call = new JSONObject(request);
++			String name = call.getString("o");
++			String method_name = call.getString("m");
++			JSONArray args = call.optJSONArray("a");
++			int argc = args == null ? 0 : args.length();
++			Object object = javascript_interfaces.get(name);
++			if (object == null)
++				return "{}";
++			for (Method method : object.getClass().getMethods()) {
++				if (!method.getName().equals(method_name) || method.getParameterTypes().length != argc ||
++				    !method.isAnnotationPresent(JavascriptInterface.class))
++					continue;
++				Class<?>[] types = method.getParameterTypes();
++				Object[] params = new Object[argc];
++				for (int i = 0; i < argc; i++)
++					params[i] = fromJson(args.isNull(i) ? null : args.get(i), types[i]);
++				Object result = method.invoke(object, params);
++				JSONObject reply = new JSONObject();
++				if (method.getReturnType() != void.class && result != null &&
++				    (result instanceof String || result instanceof Number || result instanceof Boolean))
++					reply.put("r", result);
++				return reply.toString();
++			}
++			Slog.w(TAG, "no @JavascriptInterface method " + name + "." + method_name + " taking " + argc + " arguments");
++		} catch (Exception e) {
++			Slog.w(TAG, "javascript interface call failed: " + e);
++		}
++		return "{}";
++	}
++
++	private static Object fromJson(Object value, Class<?> type) {
++		if (value == null || value == JSONObject.NULL)
++			return type.isPrimitive() ? fromJson(0, type) : null;
++		if (type == String.class)
++			return value.toString();
++		if (type == boolean.class || type == Boolean.class)
++			return value instanceof Boolean ? value : Boolean.valueOf(value.toString());
++		if (value instanceof Number || value instanceof String) {
++			double d = value instanceof Number ? ((Number)value).doubleValue() : Double.parseDouble(value.toString());
++			if (type == int.class || type == Integer.class)
++				return (int)d;
++			if (type == long.class || type == Long.class)
++				return (long)d;
++			if (type == float.class || type == Float.class)
++				return (float)d;
++			if (type == double.class || type == Double.class)
++				return d;
++			if (type == short.class || type == Short.class)
++				return (short)d;
++			if (type == byte.class || type == Byte.class)
++				return (byte)d;
+ 		}
++		return type.isInstance(value) ? value : null;
+ 	}
+ 
+-	boolean internalShouldOverrideUrlLoading(String url) {
++	// to be used by native code
++	void internalDeliverJavascriptResult(ValueCallback<String> callback, String json) {
++		if (callback != null)
++			callback.onReceiveValue(json);
++	}
++
++	boolean internalShouldOverrideUrlLoading(String url, boolean isRedirect, boolean hasGesture, String method) {
+ 		if (webViewClient != null)
+-			return webViewClient.shouldOverrideUrlLoading(this, url);
++			return webViewClient.shouldOverrideUrlLoading(this, new WebResourceRequest.Navigation(url, isRedirect, hasGesture, method));
+ 		else
+ 			return false;
+ 	}
+ 
++	// to be used by native code: the main frame failed to load
++	void internalLoadFailed(String url, final int errorCode, final String description) {
++		Slog.w(TAG, "load failed (" + errorCode + " " + description + "): " + describeUrl(url));
++		if (webViewClient == null)
++			return;
++		webViewClient.onReceivedError(this, new WebResourceRequest.Navigation(url, false, false, "GET"), new WebResourceError() {
++			@Override
++			public int getErrorCode() {
++				return errorCode;
++			}
++
++			@Override
++			public CharSequence getDescription() {
++				return description;
++			}
++		});
++	}
++
++	public class WebViewTransport {
++		private WebView webview;
++
++		public synchronized void setWebView(WebView webview) {
++			this.webview = webview;
++		}
++
++		public synchronized WebView getWebView() {
++			return webview;
++		}
++	}
++
++	public static void setDataDirectorySuffix(String suffix) {}
++
++	public static void disableWebView() {}
++
+ 	public void setVerticalScrollBarEnabled(boolean enabled) {}
+ 	public void setVerticalScrollbarOverlay(boolean overlay) {}
+ 	public void setInitialScale(int scaleInPercent) {}
+ 
+ 	public void addJavascriptInterface(Object object, String name) {
+-		// HACK: directly call onRenderingDone for OctoDroid, as the javascript interface is not implemented yet
+-		if (object.getClass().getName().startsWith("com.gh4a") && "NativeClient".equals(name)) {
+-			try {
+-				object.getClass().getMethod("onRenderingDone").invoke(object);
+-			} catch (ReflectiveOperationException e) {
+-				e.printStackTrace();
+-			}
++		List<String> methods = new ArrayList<>();
++		for (Method method : object.getClass().getMethods()) {
++			if (method.isAnnotationPresent(JavascriptInterface.class) && !methods.contains(method.getName()))
++				methods.add(method.getName());
+ 		}
++		Slog.i(TAG, "addJavascriptInterface " + name + " (" + object.getClass().getName() + "): " + methods);
++		javascript_interfaces.put(name, object);
++		native_addJavascriptInterface(widget, name, methods.toArray(new String[0]));
+ 	}
+ 
+-	public void setWebChromeClient(WebChromeClient dummy) {}
++	public void setWebChromeClient(WebChromeClient client) {
++		webChromeClient = client;
++	}
++
++	public WebChromeClient getWebChromeClient() {
++		return webChromeClient;
++	}
++
++	public WebViewClient getWebViewClient() {
++		return webViewClient;
++	}
+ 
+ 	public void removeAllViews() {}
+ 
+@@ -80,20 +225,60 @@ public class WebView extends ViewGroup {
+ 		}
+ 		// webkit doesn't allow overwriting the file:// uri scheme. So we replace it with the android-asset:// scheme
+ 		data = data.replace("file:///android_asset/", "android-asset:///assets/");
++		Slog.i(TAG, "loadDataWithBaseURL " + describeUrl(baseUrl) + " (" + mimeType + ", " + data.length() + " chars)");
+ 		native_loadDataWithBaseURL(widget, baseUrl, data, mimeType, encoding);
+ 	}
+ 
+ 	public void loadUrl(String url) {
+ 		if (url.startsWith("javascript:")) {
+-			System.out.println("loadUrl: " + url + " - not implemented yet");
++			native_evaluateJavascript(widget, url.substring("javascript:".length()), null);
+ 			return;
+ 		}
++		Slog.i(TAG, "loadUrl " + describeUrl(url));
+ 		// webkit doesn't allow overwriting the file:// uri scheme. So we replace it with the android-asset:// scheme
+ 		url = url.replace("file:///android_asset/", "android-asset:///assets/");
+ 		native_loadUrl(widget, url);
+ 	}
+ 
+-	public void stopLoading() {}
++	public void stopLoading() {
++		native_stopLoading(widget);
++	}
++
++	public boolean canGoBack() {
++		return native_canGoBack(widget);
++	}
++
++	public void goBack() {
++		native_goBack(widget);
++	}
++
++	public boolean canGoForward() {
++		return native_canGoForward(widget);
++	}
++
++	public void goForward() {
++		native_goForward(widget);
++	}
++
++	public void reload() {
++		native_reload(widget);
++	}
++
++	public String getUrl() {
++		return native_getUrl(widget);
++	}
++
++	public String getOriginalUrl() {
++		return getUrl();
++	}
++
++	public String getTitle() {
++		return native_getTitle(widget);
++	}
++
++	public int getProgress() {
++		return native_getProgress(widget);
++	}
+ 
+ 	// to be used by native code
+ 	AssetManager internalGetAssetManager() {
+@@ -114,7 +299,9 @@ public class WebView extends ViewGroup {
+ 		loadDataWithBaseURL("about:blank", data, mimeType, encoding, "about:blank");
+ 	}
+ 
+-	public void evaluateJavascript(String script, ValueCallback resultCallback) {}
++	public void evaluateJavascript(String script, ValueCallback<String> resultCallback) {
++		native_evaluateJavascript(widget, script, resultCallback);
++	}
+ 
+ 	public static void setWebContentsDebuggingEnabled(boolean enabled) {}
+ 
+@@ -133,10 +320,30 @@ public class WebView extends ViewGroup {
+ 		return new Object();
+ 	}
+ 
+-	public void removeJavascriptInterface(String name) {}
++	public void removeJavascriptInterface(String name) {
++		javascript_interfaces.remove(name); // the page keeps its stub until the next load, as on Android
++	}
+ 
+ 	@Override
+ 	protected native long native_constructor(Context context, AttributeSet attrs);
+ 	private native void native_loadDataWithBaseURL(long widget, String baseUrl, String data, String mimeType, String encoding);
+ 	private native void native_loadUrl(long widget, String url);
++	private native void native_addJavascriptInterface(long widget, String name, String[] methods);
++	private native void native_evaluateJavascript(long widget, String script, ValueCallback<String> callback);
++	native void native_setUserAgent(long widget, String userAgent);
++	native String native_getUserAgent(long widget);
++	native void native_setJavaScriptEnabled(long widget, boolean enabled);
++	static native String native_getDefaultUserAgent();
++	private native void native_stopLoading(long widget);
++	private native boolean native_canGoBack(long widget);
++	private native void native_goBack(long widget);
++	private native boolean native_canGoForward(long widget);
++	private native void native_goForward(long widget);
++	private native void native_reload(long widget);
++	private native String native_getUrl(long widget);
++	private native String native_getTitle(long widget);
++	private native int native_getProgress(long widget);
++	long internalGetWidget() {
++		return widget;
++	}
+ }

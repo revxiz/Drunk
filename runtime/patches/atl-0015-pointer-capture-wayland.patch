@@ -1,0 +1,1252 @@
+diff --git a/meson.build b/meson.build
+index 5cc585c4..ecd11201 100644
+--- a/meson.build
++++ b/meson.build
+@@ -60,12 +60,14 @@ libandroid_so = shared_library('android', [
+                                           	'src/libandroid/bitmap.c',
+                                           	'src/libandroid/configuration.c',
+                                           	'src/libandroid/egl.c',
++                                          	'src/libandroid/etc2_transcode.c',
+                                           	'src/libandroid/input.c',
+                                           	'src/libandroid/looper.c',
+                                           	'src/libandroid/media.c',
+                                           	'src/libandroid/native_window.c',
+                                           	'src/libandroid/sensor.c',
+                                           	'src/libandroid/trace.c',
++                                          	'src/libandroid/vulkan_etc2.c',
+                                           ],
+                                           install: true,
+                                           soversion: 0,
+@@ -104,7 +106,6 @@ libtranslationlayer_so = shared_library('translation_layer_main', [
+                                                                   	'src/api-impl-jni/app/android_app_WallpaperManager.c',
+                                                                         'src/api-impl-jni/android_inputmethodservice_InputMethodService.c',
+                                                                   	'src/api-impl-jni/AssetInputStream.c',
+-                                                                  	'src/api-impl-jni/audio/android_media_AudioManager.c',
+                                                                   	'src/api-impl-jni/audio/android_media_AudioRecord.c',
+                                                                   	'src/api-impl-jni/audio/android_media_AudioTrack.c',
+                                                                   	'src/api-impl-jni/audio/android_media_SoundPool.c',
+@@ -148,6 +149,8 @@ libtranslationlayer_so = shared_library('translation_layer_main', [
+                                                                   	'src/api-impl-jni/views/AndroidLayout.c',
+                                                                   	'src/api-impl-jni/views/android_view_inputmethod_InputMethodManager.c',
+                                                                   	'src/api-impl-jni/views/android_view_View.c',
++                                                                  	'src/api-impl-jni/views/pointer_capture.c',
++                                                                  	'src/api-impl-jni/app_quirks/roblox.c',
+                                                                   	'src/api-impl-jni/views/android_view_ViewGroup.c',
+                                                                   	'src/api-impl-jni/views/android_view_ViewTreeObserver.c',
+                                                                   	'src/api-impl-jni/views/android_view_WindowManagerImpl.c',
+diff --git a/protocol/meson.build b/protocol/meson.build
+index 089645b3..f5aa4ce0 100644
+--- a/protocol/meson.build
++++ b/protocol/meson.build
+@@ -9,6 +9,8 @@ wayland_scanner = find_program('wayland-scanner')
+ wl_protos = [
+   ['input-method-unstable-v2.xml'],
+   ['virtual-keyboard-unstable-v1.xml'],
++  ['pointer-constraints-unstable-v1.xml'],
++  ['relative-pointer-unstable-v1.xml'],
+ ]
+ 
+ wl_proto_sources = []
+diff --git a/protocol/pointer-constraints-unstable-v1.xml b/protocol/pointer-constraints-unstable-v1.xml
+new file mode 100644
+index 00000000..83b0a1c2
+--- /dev/null
++++ b/protocol/pointer-constraints-unstable-v1.xml
+@@ -0,0 +1,334 @@
++<?xml version="1.0" encoding="UTF-8"?>
++<protocol name="pointer_constraints_unstable_v1">
++
++  <copyright>
++    Copyright © 2014      Jonas Ådahl
++    Copyright © 2015      Red Hat Inc.
++
++    Permission is hereby granted, free of charge, to any person obtaining a
++    copy of this software and associated documentation files (the "Software"),
++    to deal in the Software without restriction, including without limitation
++    the rights to use, copy, modify, merge, publish, distribute, sublicense,
++    and/or sell copies of the Software, and to permit persons to whom the
++    Software is furnished to do so, subject to the following conditions:
++
++    The above copyright notice and this permission notice (including the next
++    paragraph) shall be included in all copies or substantial portions of the
++    Software.
++
++    THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++    IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++    FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.  IN NO EVENT SHALL
++    THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++    LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
++    FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
++    DEALINGS IN THE SOFTWARE.
++  </copyright>
++
++  <description summary="protocol for constraining pointer motions">
++    This protocol specifies a set of interfaces used for adding constraints to
++    the motion of a pointer. Possible constraints include confining pointer
++    motions to a given region, or locking it to its current position.
++
++    In order to constrain the pointer, a client must first bind the global
++    interface "wp_pointer_constraints" which, if a compositor supports pointer
++    constraints, is exposed by the registry. Using the bound global object, the
++    client uses the request that corresponds to the type of constraint it wants
++    to make. See wp_pointer_constraints for more details.
++
++    Warning! The protocol described in this file is experimental and backward
++    incompatible changes may be made. Backward compatible changes may be added
++    together with the corresponding interface version bump. Backward
++    incompatible changes are done by bumping the version number in the protocol
++    and interface names and resetting the interface version. Once the protocol
++    is to be declared stable, the 'z' prefix and the version number in the
++    protocol and interface names are removed and the interface version number is
++    reset.
++  </description>
++
++  <interface name="zwp_pointer_constraints_v1" version="1">
++    <description summary="constrain the movement of a pointer">
++      The global interface exposing pointer constraining functionality. It
++      exposes two requests: lock_pointer for locking the pointer to its
++      position, and confine_pointer for locking the pointer to a region.
++
++      The lock_pointer and confine_pointer requests create the objects
++      wp_locked_pointer and wp_confined_pointer respectively, and the client can
++      use these objects to interact with the lock.
++
++      For any surface, only one lock or confinement may be active across all
++      wl_pointer objects of the same seat. If a lock or confinement is requested
++      when another lock or confinement is active or requested on the same surface
++      and with any of the wl_pointer objects of the same seat, an
++      'already_constrained' error will be raised.
++    </description>
++
++    <enum name="error">
++      <description summary="wp_pointer_constraints error values">
++	These errors can be emitted in response to wp_pointer_constraints
++	requests.
++      </description>
++      <entry name="already_constrained" value="1"
++	     summary="pointer constraint already requested on that surface"/>
++    </enum>
++
++    <enum name="lifetime">
++      <description summary="constraint lifetime">
++	These values represent different lifetime semantics. They are passed
++	as arguments to the factory requests to specify how the constraint
++	lifetimes should be managed.
++      </description>
++      <entry name="oneshot" value="1">
++	<description summary="the pointer constraint is defunct once deactivated">
++	  A oneshot pointer constraint will never reactivate once it has been
++	  deactivated. See the corresponding deactivation event
++	  (wp_locked_pointer.unlocked and wp_confined_pointer.unconfined) for
++	  details.
++	</description>
++      </entry>
++      <entry name="persistent" value="2">
++	<description summary="the pointer constraint may reactivate">
++	  A persistent pointer constraint may again reactivate once it has
++	  been deactivated. See the corresponding deactivation event
++	  (wp_locked_pointer.unlocked and wp_confined_pointer.unconfined) for
++	  details.
++	</description>
++      </entry>
++    </enum>
++
++    <request name="destroy" type="destructor">
++      <description summary="destroy the pointer constraints manager object">
++	Used by the client to notify the server that it will no longer use this
++	pointer constraints object.
++      </description>
++    </request>
++
++    <request name="lock_pointer">
++      <description summary="lock pointer to a position">
++	The lock_pointer request lets the client request to disable movements of
++	the virtual pointer (i.e. the cursor), effectively locking the pointer
++	to a position. This request may not take effect immediately; in the
++	future, when the compositor deems implementation-specific constraints
++	are satisfied, the pointer lock will be activated and the compositor
++	sends a locked event.
++
++	The protocol provides no guarantee that the constraints are ever
++	satisfied, and does not require the compositor to send an error if the
++	constraints cannot ever be satisfied. It is thus possible to request a
++	lock that will never activate.
++
++	There may not be another pointer constraint of any kind requested or
++	active on the surface for any of the wl_pointer objects of the seat of
++	the passed pointer when requesting a lock. If there is, an error will be
++	raised. See general pointer lock documentation for more details.
++
++	The intersection of the region passed with this request and the input
++	region of the surface is used to determine where the pointer must be
++	in order for the lock to activate. It is up to the compositor whether to
++	warp the pointer or require some kind of user interaction for the lock
++	to activate. If the region is null the surface input region is used.
++
++	A surface may receive pointer focus without the lock being activated.
++
++	The request creates a new object wp_locked_pointer which is used to
++	interact with the lock as well as receive updates about its state. See
++	the the description of wp_locked_pointer for further information.
++
++	Note that while a pointer is locked, the wl_pointer objects of the
++	corresponding seat will not emit any wl_pointer.motion events, but
++	relative motion events will still be emitted via wp_relative_pointer
++	objects of the same seat. wl_pointer.axis and wl_pointer.button events
++	are unaffected.
++      </description>
++      <arg name="id" type="new_id" interface="zwp_locked_pointer_v1"/>
++      <arg name="surface" type="object" interface="wl_surface"
++	   summary="surface to lock pointer to"/>
++      <arg name="pointer" type="object" interface="wl_pointer"
++	   summary="the pointer that should be locked"/>
++      <arg name="region" type="object" interface="wl_region" allow-null="true"
++	   summary="region of surface"/>
++      <arg name="lifetime" type="uint" enum="lifetime" summary="lock lifetime"/>
++    </request>
++
++    <request name="confine_pointer">
++      <description summary="confine pointer to a region">
++	The confine_pointer request lets the client request to confine the
++	pointer cursor to a given region. This request may not take effect
++	immediately; in the future, when the compositor deems implementation-
++	specific constraints are satisfied, the pointer confinement will be
++	activated and the compositor sends a confined event.
++
++	The intersection of the region passed with this request and the input
++	region of the surface is used to determine where the pointer must be
++	in order for the confinement to activate. It is up to the compositor
++	whether to warp the pointer or require some kind of user interaction for
++	the confinement to activate. If the region is null the surface input
++	region is used.
++
++	The request will create a new object wp_confined_pointer which is used
++	to interact with the confinement as well as receive updates about its
++	state. See the the description of wp_confined_pointer for further
++	information.
++      </description>
++      <arg name="id" type="new_id" interface="zwp_confined_pointer_v1"/>
++      <arg name="surface" type="object" interface="wl_surface"
++	   summary="surface to lock pointer to"/>
++      <arg name="pointer" type="object" interface="wl_pointer"
++	   summary="the pointer that should be confined"/>
++      <arg name="region" type="object" interface="wl_region" allow-null="true"
++	   summary="region of surface"/>
++      <arg name="lifetime" type="uint" enum="lifetime" summary="confinement lifetime"/>
++    </request>
++  </interface>
++
++  <interface name="zwp_locked_pointer_v1" version="1">
++    <description summary="receive relative pointer motion events">
++      The wp_locked_pointer interface represents a locked pointer state.
++
++      While the lock of this object is active, the wl_pointer objects of the
++      associated seat will not emit any wl_pointer.motion events.
++
++      This object will send the event 'locked' when the lock is activated.
++      Whenever the lock is activated, it is guaranteed that the locked surface
++      will already have received pointer focus and that the pointer will be
++      within the region passed to the request creating this object.
++
++      To unlock the pointer, send the destroy request. This will also destroy
++      the wp_locked_pointer object.
++
++      If the compositor decides to unlock the pointer the unlocked event is
++      sent. See wp_locked_pointer.unlock for details.
++
++      When unlocking, the compositor may warp the cursor position to the set
++      cursor position hint. If it does, it will not result in any relative
++      motion events emitted via wp_relative_pointer.
++
++      If the surface the lock was requested on is destroyed and the lock is not
++      yet activated, the wp_locked_pointer object is now defunct and must be
++      destroyed.
++    </description>
++
++    <request name="destroy" type="destructor">
++      <description summary="destroy the locked pointer object">
++	Destroy the locked pointer object. If applicable, the compositor will
++	unlock the pointer.
++      </description>
++    </request>
++
++    <request name="set_cursor_position_hint">
++      <description summary="set the pointer cursor position hint">
++	Set the cursor position hint relative to the top left corner of the
++	surface.
++
++	If the client is drawing its own cursor, it should update the position
++	hint to the position of its own cursor. A compositor may use this
++	information to warp the pointer upon unlock in order to avoid pointer
++	jumps.
++
++	The cursor position hint is double-buffered state, see
++	wl_surface.commit.
++      </description>
++      <arg name="surface_x" type="fixed"
++	   summary="surface-local x coordinate"/>
++      <arg name="surface_y" type="fixed"
++	   summary="surface-local y coordinate"/>
++    </request>
++
++    <request name="set_region">
++      <description summary="set a new lock region">
++	Set a new region used to lock the pointer.
++
++	The new lock region is double-buffered, see wl_surface.commit.
++
++	For details about the lock region, see wp_locked_pointer.
++      </description>
++      <arg name="region" type="object" interface="wl_region" allow-null="true"
++	   summary="region of surface"/>
++    </request>
++
++    <event name="locked">
++      <description summary="lock activation event">
++	Notification that the pointer lock of the seat's pointer is activated.
++      </description>
++    </event>
++
++    <event name="unlocked">
++      <description summary="lock deactivation event">
++	Notification that the pointer lock of the seat's pointer is no longer
++	active. If this is a oneshot pointer lock (see
++	wp_pointer_constraints.lifetime) this object is now defunct and should
++	be destroyed. If this is a persistent pointer lock (see
++	wp_pointer_constraints.lifetime) this pointer lock may again
++	reactivate in the future.
++      </description>
++    </event>
++  </interface>
++
++  <interface name="zwp_confined_pointer_v1" version="1">
++    <description summary="confined pointer object">
++      The wp_confined_pointer interface represents a confined pointer state.
++
++      This object will send the event 'confined' when the confinement is
++      activated. Whenever the confinement is activated, it is guaranteed that
++      the surface the pointer is confined to will already have received pointer
++      focus and that the pointer will be within the region passed to the request
++      creating this object. It is up to the compositor to decide whether this
++      requires some user interaction and if the pointer will warp to within the
++      passed region if outside.
++
++      To unconfine the pointer, send the destroy request. This will also destroy
++      the wp_confined_pointer object.
++
++      If the compositor decides to unconfine the pointer the unconfined event is
++      sent. The wp_confined_pointer object is at this point defunct and should
++      be destroyed.
++    </description>
++
++    <request name="destroy" type="destructor">
++      <description summary="destroy the confined pointer object">
++	Destroy the confined pointer object. If applicable, the compositor will
++	unconfine the pointer.
++      </description>
++    </request>
++
++    <request name="set_region">
++      <description summary="set a new confine region">
++	Set a new region used to confine the pointer.
++
++	The new confine region is double-buffered, see wl_surface.commit.
++
++	If the confinement is active when the new confinement region is applied
++	and the pointer ends up outside of newly applied region, the pointer may
++	warped to a position within the new confinement region. If warped, a
++	wl_pointer.motion event will be emitted, but no
++	wp_relative_pointer.relative_motion event.
++
++	The compositor may also, instead of using the new region, unconfine the
++	pointer.
++
++	For details about the confine region, see wp_confined_pointer.
++      </description>
++      <arg name="region" type="object" interface="wl_region" allow-null="true"
++	   summary="region of surface"/>
++    </request>
++
++    <event name="confined">
++      <description summary="pointer confined">
++	Notification that the pointer confinement of the seat's pointer is
++	activated.
++      </description>
++    </event>
++
++    <event name="unconfined">
++      <description summary="pointer unconfined">
++	Notification that the pointer confinement of the seat's pointer is no
++	longer active. If this is a oneshot pointer confinement (see
++	wp_pointer_constraints.lifetime) this object is now defunct and should
++	be destroyed. If this is a persistent pointer confinement (see
++	wp_pointer_constraints.lifetime) this pointer confinement may again
++	reactivate in the future.
++      </description>
++    </event>
++  </interface>
++
++</protocol>
+diff --git a/protocol/relative-pointer-unstable-v1.xml b/protocol/relative-pointer-unstable-v1.xml
+new file mode 100644
+index 00000000..ca6f81d1
+--- /dev/null
++++ b/protocol/relative-pointer-unstable-v1.xml
+@@ -0,0 +1,136 @@
++<?xml version="1.0" encoding="UTF-8"?>
++<protocol name="relative_pointer_unstable_v1">
++
++  <copyright>
++    Copyright © 2014      Jonas Ådahl
++    Copyright © 2015      Red Hat Inc.
++
++    Permission is hereby granted, free of charge, to any person obtaining a
++    copy of this software and associated documentation files (the "Software"),
++    to deal in the Software without restriction, including without limitation
++    the rights to use, copy, modify, merge, publish, distribute, sublicense,
++    and/or sell copies of the Software, and to permit persons to whom the
++    Software is furnished to do so, subject to the following conditions:
++
++    The above copyright notice and this permission notice (including the next
++    paragraph) shall be included in all copies or substantial portions of the
++    Software.
++
++    THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++    IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++    FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.  IN NO EVENT SHALL
++    THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++    LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
++    FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
++    DEALINGS IN THE SOFTWARE.
++  </copyright>
++
++  <description summary="protocol for relative pointer motion events">
++    This protocol specifies a set of interfaces used for making clients able to
++    receive relative pointer events not obstructed by barriers (such as the
++    monitor edge or other pointer barriers).
++
++    To start receiving relative pointer events, a client must first bind the
++    global interface "wp_relative_pointer_manager" which, if a compositor
++    supports relative pointer motion events, is exposed by the registry. After
++    having created the relative pointer manager proxy object, the client uses
++    it to create the actual relative pointer object using the
++    "get_relative_pointer" request given a wl_pointer. The relative pointer
++    motion events will then, when applicable, be transmitted via the proxy of
++    the newly created relative pointer object. See the documentation of the
++    relative pointer interface for more details.
++
++    Warning! The protocol described in this file is experimental and backward
++    incompatible changes may be made. Backward compatible changes may be added
++    together with the corresponding interface version bump. Backward
++    incompatible changes are done by bumping the version number in the protocol
++    and interface names and resetting the interface version. Once the protocol
++    is to be declared stable, the 'z' prefix and the version number in the
++    protocol and interface names are removed and the interface version number is
++    reset.
++  </description>
++
++  <interface name="zwp_relative_pointer_manager_v1" version="1">
++    <description summary="get relative pointer objects">
++      A global interface used for getting the relative pointer object for a
++      given pointer.
++    </description>
++
++    <request name="destroy" type="destructor">
++      <description summary="destroy the relative pointer manager object">
++	Used by the client to notify the server that it will no longer use this
++	relative pointer manager object.
++      </description>
++    </request>
++
++    <request name="get_relative_pointer">
++      <description summary="get a relative pointer object">
++	Create a relative pointer interface given a wl_pointer object. See the
++	wp_relative_pointer interface for more details.
++      </description>
++      <arg name="id" type="new_id" interface="zwp_relative_pointer_v1"/>
++      <arg name="pointer" type="object" interface="wl_pointer"/>
++    </request>
++  </interface>
++
++  <interface name="zwp_relative_pointer_v1" version="1">
++    <description summary="relative pointer object">
++      A wp_relative_pointer object is an extension to the wl_pointer interface
++      used for emitting relative pointer events. It shares the same focus as
++      wl_pointer objects of the same seat and will only emit events when it has
++      focus.
++    </description>
++
++    <request name="destroy" type="destructor">
++      <description summary="release the relative pointer object"/>
++    </request>
++
++    <event name="relative_motion">
++      <description summary="relative pointer motion">
++	Relative x/y pointer motion from the pointer of the seat associated with
++	this object.
++
++	A relative motion is in the same dimension as regular wl_pointer motion
++	events, except they do not represent an absolute position. For example,
++	moving a pointer from (x, y) to (x', y') would have the equivalent
++	relative motion (x' - x, y' - y). If a pointer motion caused the
++	absolute pointer position to be clipped by for example the edge of the
++	monitor, the relative motion is unaffected by the clipping and will
++	represent the unclipped motion.
++
++	This event also contains non-accelerated motion deltas. The
++	non-accelerated delta is, when applicable, the regular pointer motion
++	delta as it was before having applied motion acceleration and other
++	transformations such as normalization.
++
++	Note that the non-accelerated delta does not represent 'raw' events as
++	they were read from some device. Pointer motion acceleration is device-
++	and configuration-specific and non-accelerated deltas and accelerated
++	deltas may have the same value on some devices.
++
++	Relative motions are not coupled to wl_pointer.motion events, and can be
++	sent in combination with such events, but also independently. There may
++	also be scenarios where wl_pointer.motion is sent, but there is no
++	relative motion. The order of an absolute and relative motion event
++	originating from the same physical motion is not guaranteed.
++
++	If the client needs button events or focus state, it can receive them
++	from a wl_pointer object of the same seat that the wp_relative_pointer
++	object is associated with.
++      </description>
++      <arg name="utime_hi" type="uint"
++	   summary="high 32 bits of a 64 bit timestamp with microsecond granularity"/>
++      <arg name="utime_lo" type="uint"
++	   summary="low 32 bits of a 64 bit timestamp with microsecond granularity"/>
++      <arg name="dx" type="fixed"
++	   summary="the x component of the motion vector"/>
++      <arg name="dy" type="fixed"
++	   summary="the y component of the motion vector"/>
++      <arg name="dx_unaccel" type="fixed"
++	   summary="the x component of the unaccelerated motion vector"/>
++      <arg name="dy_unaccel" type="fixed"
++	   summary="the y component of the unaccelerated motion vector"/>
++    </event>
++  </interface>
++
++</protocol>
+diff --git a/src/api-impl-jni/views/pointer_capture.c b/src/api-impl-jni/views/pointer_capture.c
+new file mode 100644
+index 00000000..e5456ab9
+--- /dev/null
++++ b/src/api-impl-jni/views/pointer_capture.c
+@@ -0,0 +1,564 @@
++/* View pointer capture (Android 8+) on Wayland: the pointer is locked with
++ * pointer-constraints and the captured view gets relative-pointer motion as
++ * SOURCE_MOUSE_RELATIVE events. Games use it for mouse look.
++ *
++ * The same lock also follows a mouse lock an app keeps without pointer capture. Roblox
++ * holds its cursor in place itself while the right button turns the camera
++ * (MouseBehavior.LockCurrentPosition) and works out deltas between positions, so the desktop
++ * pointer drifted away from Roblox's cursor and stopped at the screen edge. While the engine
++ * reports a lock, the pointer is locked here as well and relative motion goes to the view's
++ * OnCapturedPointerListener, which Roblox turns into deltas at the locked position. */
++
++#include <gtk/gtk.h>
++#include <gdk/wayland/gdkwayland.h>
++
++#include "../defines.h"
++#include "../util.h"
++
++#include "../app_quirks/roblox.h"
++#include "../widgets/WrapperWidget.h"
++
++#include "pointer-constraints-unstable-v1-client-protocol.h"
++#include "relative-pointer-unstable-v1-client-protocol.h"
++
++#include "../generated_headers/android_view_View.h"
++#include "pointer_capture.h"
++#include "pointer_capture_logic.h"
++
++#define SOURCE_MOUSE_RELATIVE 0x00020004
++#define ACTION_DOWN           0
++#define ACTION_UP             1
++#define ACTION_MOVE           2
++#define ACTION_SCROLL         8
++#define ACTION_BUTTON_PRESS   11
++#define ACTION_BUTTON_RELEASE 12
++
++#define SYNC_POLL_INTERVAL_MS 16
++#define SYNC_BURST_TICKS      16 /* ~256 ms burst after key/button/scroll events */
++#define PENDING_LOCK_TIMEOUT_US (500 * 1000)
++
++extern GtkWindow *window;
++
++static struct {
++	bool initialized;
++	struct zwp_pointer_constraints_v1 *constraints;
++	struct zwp_relative_pointer_manager_v1 *relative_manager;
++	struct zwp_locked_pointer_v1 *locked_pointer;
++	struct zwp_relative_pointer_v1 *relative_pointer;
++	jobject view; /* global ref to the view holding (or waiting for) the lock */
++	WrapperWidget *remembered_wrapper; /* weak pointer to last view with captured_pointer_listener */
++	bool active;
++	bool requested; /* by requestPointerCapture (or LockCenter), rather than follow_app */
++	struct atl_rel_accum accum;
++	guint sync_timer_id;
++	int burst_ticks;
++	gint64 lock_requested_at_us;
++	gint64 last_motion_sync_us;
++	int raw_mouse; /* -1 unset, 0 compositor-scaled dx/dy, 1 raw dx_unaccel/dy_unaccel */
++	bool jni_ids_ready;
++	jfieldID relative_dx_field;
++	jfieldID relative_dy_field;
++	jfieldID button_state_field;
++	jfieldID action_button_field;
++	jmethodID dispatch_captured_method;
++	jmethodID pointer_capture_changed_method;
++} capture = { .raw_mouse = -1 };
++
++static bool use_raw_mouse(void)
++{
++	if (capture.raw_mouse == -1) {
++		const char *env = getenv("ATL_RAW_MOUSE");
++		capture.raw_mouse = (env && !strcmp(env, "1")) ? 1 : 0;
++	}
++	return capture.raw_mouse == 1;
++}
++
++static void ensure_jni_ids(JNIEnv *env)
++{
++	if (capture.jni_ids_ready)
++		return;
++	capture.relative_dx_field = _FIELD_ID(handle_cache.motion_event.class, "relative_dx", "F");
++	capture.relative_dy_field = _FIELD_ID(handle_cache.motion_event.class, "relative_dy", "F");
++	capture.button_state_field = _FIELD_ID(handle_cache.motion_event.class, "buttonState", "I");
++	capture.action_button_field = _FIELD_ID(handle_cache.motion_event.class, "actionButton", "I");
++	capture.dispatch_captured_method = _METHOD(handle_cache.view.class, "dispatchCapturedPointerEvent", "(Landroid/view/MotionEvent;)Z");
++	capture.pointer_capture_changed_method = _METHOD(handle_cache.view.class, "pointerCaptureChanged", "(Z)V");
++	capture.jni_ids_ready = true;
++}
++
++static void registry_global(void *data, struct wl_registry *registry, uint32_t name, const char *interface, uint32_t version)
++{
++	if (!strcmp(interface, zwp_pointer_constraints_v1_interface.name))
++		capture.constraints = wl_registry_bind(registry, name, &zwp_pointer_constraints_v1_interface, 1);
++	else if (!strcmp(interface, zwp_relative_pointer_manager_v1_interface.name))
++		capture.relative_manager = wl_registry_bind(registry, name, &zwp_relative_pointer_manager_v1_interface, 1);
++}
++
++static void registry_global_remove(void *data, struct wl_registry *registry, uint32_t name) {}
++
++static const struct wl_registry_listener registry_listener = {
++	registry_global,
++	registry_global_remove,
++};
++
++static void bind_globals(struct wl_display *display)
++{
++	/* bind on a private queue so the roundtrip doesn't dispatch GDK's events, then hand
++	 * the globals to the default queue that GDK's main loop dispatches */
++	struct wl_event_queue *queue = wl_display_create_queue(display);
++	struct wl_display *wrapper = wl_proxy_create_wrapper(display);
++	wl_proxy_set_queue((struct wl_proxy *)wrapper, queue);
++	struct wl_registry *registry = wl_display_get_registry(wrapper);
++	wl_registry_add_listener(registry, &registry_listener, NULL);
++	wl_display_roundtrip_queue(display, queue);
++	if (capture.constraints)
++		wl_proxy_set_queue((struct wl_proxy *)capture.constraints, NULL);
++	if (capture.relative_manager)
++		wl_proxy_set_queue((struct wl_proxy *)capture.relative_manager, NULL);
++	wl_registry_destroy(registry);
++	wl_proxy_wrapper_destroy(wrapper);
++	wl_event_queue_destroy(queue);
++}
++
++static void release_capture(void);
++static void start_sync_timer(void);
++static void stop_sync_timer_if_idle(void);
++static const struct zwp_relative_pointer_v1_listener relative_pointer_listener;
++
++/* Window-level capture-phase interceptor so mouse clicks, moves, and scroll wheel reach the
++ * captured view even if the locked cursor happens to sit over a sibling overlay without its own
++ * touch/scroll listener, and never leak absolute coordinates into onTouch / onGenericMotion. */
++static gboolean on_window_captured_event(GtkEventControllerLegacy *controller, GdkEvent *event, gpointer user_data)
++{
++	if (!atl_capture_should_intercept(capture.view != NULL, capture.active))
++		return FALSE;
++	return atl_mouse_handle_captured_event(event);
++}
++
++/* Android ends pointer capture when the window loses focus. A lock requested while the window
++ * is unfocused (say minimized) can stay pending after it comes back, and Roblox ignores the mouse
++ * while it waits for capture, so requests are refused until the window has focus again. On focus
++ * regain, schedule a sync burst so Shift-Lock / camera lock resumes cleanly. */
++static void window_active_changed(GObject *object, GParamSpec *pspec, gpointer user_data)
++{
++	if (!gtk_window_is_active(window)) {
++		atl_mouse_release_held_buttons();
++		if (capture.view)
++			release_capture();
++	} else {
++		atl_pointer_capture_schedule_sync();
++	}
++}
++
++/* Releasing pointer capture on fullscreen <-> windowed transitions prevents a stuck Wayland
++ * pointer lock or capture-phase event swallow from locking out the titlebar and window controls. */
++static void window_fullscreen_changed(GObject *object, GParamSpec *pspec, gpointer user_data)
++{
++	atl_mouse_release_held_buttons();
++	if (capture.view)
++		release_capture();
++	atl_pointer_capture_schedule_sync();
++}
++
++static bool ensure_globals(void)
++{
++	if (!window)
++		return false;
++	GdkDisplay *display = gtk_widget_get_display(GTK_WIDGET(window));
++	if (!GDK_IS_WAYLAND_DISPLAY(display))
++		return false;
++	if (!capture.initialized) {
++		bind_globals(gdk_wayland_display_get_wl_display(display));
++		g_signal_connect(window, "notify::is-active", G_CALLBACK(window_active_changed), NULL);
++		g_signal_connect(window, "notify::fullscreened", G_CALLBACK(window_fullscreen_changed), NULL);
++		GtkEventController *controller = GTK_EVENT_CONTROLLER(gtk_event_controller_legacy_new());
++		gtk_event_controller_set_propagation_phase(controller, GTK_PHASE_CAPTURE);
++		g_signal_connect(controller, "event", G_CALLBACK(on_window_captured_event), NULL);
++		gtk_widget_add_controller(GTK_WIDGET(window), controller);
++		capture.initialized = true;
++		if (!capture.constraints || !capture.relative_manager)
++			fprintf(stderr, "ATL: compositor lacks pointer-constraints or relative-pointer, pointer capture unavailable\n");
++	}
++	return capture.constraints && capture.relative_manager;
++}
++
++static void notify_capture_changed(bool has_capture)
++{
++	if (!capture.view)
++		return;
++	JNIEnv *env = get_jni_env();
++	ensure_jni_ids(env);
++	(*env)->CallVoidMethod(env, capture.view, capture.pointer_capture_changed_method, (jboolean)has_capture);
++	if ((*env)->ExceptionCheck(env))
++		atl_report_exception(env);
++}
++
++static void release_capture(void)
++{
++	bool notify = capture.active && capture.requested;
++	capture.active = false;
++	capture.lock_requested_at_us = 0;
++	capture.last_motion_sync_us = 0;
++	atl_rel_accum_reset(&capture.accum);
++	if (capture.relative_pointer)
++		zwp_relative_pointer_v1_destroy(capture.relative_pointer);
++	if (capture.locked_pointer)
++		zwp_locked_pointer_v1_destroy(capture.locked_pointer);
++	capture.relative_pointer = NULL;
++	capture.locked_pointer = NULL;
++	if (!capture.view) {
++		atl_cursor_set_captured(false);
++		stop_sync_timer_if_idle();
++		return;
++	}
++	jobject old_view = capture.view;
++	capture.view = NULL;
++	capture.requested = false;
++	atl_cursor_set_captured(false);
++	stop_sync_timer_if_idle();
++	if (notify) {
++		JNIEnv *env = get_jni_env();
++		ensure_jni_ids(env);
++		(*env)->CallVoidMethod(env, old_view, capture.pointer_capture_changed_method, (jboolean)false);
++		if ((*env)->ExceptionCheck(env))
++			atl_report_exception(env);
++	}
++	JNIEnv *env = get_jni_env();
++	(*env)->DeleteGlobalRef(env, old_view);
++}
++
++static void locked(void *data, struct zwp_locked_pointer_v1 *locked_pointer)
++{
++	capture.active = true;
++	capture.lock_requested_at_us = 0;
++	atl_rel_accum_reset(&capture.accum);
++	atl_cursor_set_captured(true);
++	if (capture.requested)
++		notify_capture_changed(true);
++}
++
++/* oneshot lock: the compositor ends it when the window loses focus, as Android does */
++static void unlocked(void *data, struct zwp_locked_pointer_v1 *locked_pointer)
++{
++	release_capture();
++	if (window && gtk_window_is_active(window))
++		atl_pointer_capture_schedule_sync();
++}
++
++static const struct zwp_locked_pointer_v1_listener locked_pointer_listener = {
++	locked,
++	unlocked,
++};
++
++static bool lock_pointer(JNIEnv *env, jobject view)
++{
++	GdkDisplay *display = gtk_widget_get_display(GTK_WIDGET(window));
++	GdkDevice *pointer = gdk_seat_get_pointer(gdk_display_get_default_seat(display));
++	struct wl_pointer *wl_pointer = gdk_wayland_device_get_wl_pointer(pointer);
++	struct wl_surface *wl_surface = gdk_wayland_surface_get_wl_surface(gtk_native_get_surface(GTK_NATIVE(window)));
++	if (!wl_pointer || !wl_surface)
++		return false;
++
++	atl_rel_accum_reset(&capture.accum);
++	capture.view = (*env)->NewGlobalRef(env, view);
++	capture.lock_requested_at_us = g_get_monotonic_time();
++	capture.locked_pointer = zwp_pointer_constraints_v1_lock_pointer(capture.constraints, wl_surface, wl_pointer, NULL,
++	                                                                 ZWP_POINTER_CONSTRAINTS_V1_LIFETIME_ONESHOT);
++	zwp_locked_pointer_v1_add_listener(capture.locked_pointer, &locked_pointer_listener, NULL);
++	capture.relative_pointer = zwp_relative_pointer_manager_v1_get_relative_pointer(capture.relative_manager, wl_pointer);
++	zwp_relative_pointer_v1_add_listener(capture.relative_pointer, &relative_pointer_listener, NULL);
++	start_sync_timer();
++	return true;
++}
++
++static void relative_motion(void *data, struct zwp_relative_pointer_v1 *relative_pointer, uint32_t utime_hi, uint32_t utime_lo,
++                            wl_fixed_t dx, wl_fixed_t dy, wl_fixed_t dx_unaccel, wl_fixed_t dy_unaccel)
++{
++	if (!capture.active || !capture.view)
++		return;
++
++	/* Rate-limit engine lock-state polling so 1000 Hz mice don't contend on the engine mutex
++	 * every millisecond; key/button/scroll events and the 16 ms sync timer handle transitions. */
++	gint64 now = g_get_monotonic_time();
++	if (now - capture.last_motion_sync_us >= SYNC_POLL_INTERVAL_MS * 1000) {
++		capture.last_motion_sync_us = now;
++		atl_pointer_capture_sync();
++		if (!capture.active || !capture.view)
++			return;
++	}
++
++	double motion_x = 0.0, motion_y = 0.0;
++	atl_capture_select_motion(wl_fixed_to_double(dx), wl_fixed_to_double(dy),
++	                          wl_fixed_to_double(dx_unaccel), wl_fixed_to_double(dy_unaccel),
++	                          use_raw_mouse(), &motion_x, &motion_y);
++	float rel_x = 0.0f;
++	float rel_y = 0.0f;
++	if (!atl_rel_accum_step(&capture.accum, motion_x, motion_y, &rel_x, &rel_y))
++		return;
++
++	JNIEnv *env = atl_push_local_frame();
++	ensure_jni_ids(env);
++	jlong time_ms = (((uint64_t)utime_hi << 32) | utime_lo) / 1000;
++	jobject motion_event = (*env)->NewObject(env, handle_cache.motion_event.class, handle_cache.motion_event.constructor_single,
++	                                         SOURCE_MOUSE_RELATIVE, ACTION_MOVE, time_ms, rel_x, rel_y, rel_x, rel_y);
++	(*env)->SetFloatField(env, motion_event, capture.relative_dx_field, rel_x);
++	(*env)->SetFloatField(env, motion_event, capture.relative_dy_field, rel_y);
++	(*env)->SetIntField(env, motion_event, capture.button_state_field, atl_mouse_button_state());
++	(*env)->CallBooleanMethod(env, capture.view, capture.dispatch_captured_method, motion_event);
++	if ((*env)->ExceptionCheck(env))
++		atl_report_exception(env);
++	atl_pop_local_frame(env);
++}
++
++static const struct zwp_relative_pointer_v1_listener relative_pointer_listener = {
++	relative_motion,
++};
++
++static bool wrapper_has_captured_listener(JNIEnv *env, WrapperWidget *wrapper)
++{
++	if (!wrapper || !wrapper->jobj)
++		return false;
++	jobject listener = _GET_OBJ_FIELD(wrapper->jobj, "captured_pointer_listener", "Landroid/view/View$OnCapturedPointerListener;");
++	if (!listener)
++		return false;
++	(*env)->DeleteLocalRef(env, listener);
++	return true;
++}
++
++void atl_pointer_capture_remember_view(WrapperWidget *wrapper)
++{
++	if (!wrapper || wrapper == capture.remembered_wrapper)
++		return;
++	if (capture.remembered_wrapper)
++		g_object_remove_weak_pointer(G_OBJECT(capture.remembered_wrapper), (gpointer *)&capture.remembered_wrapper);
++	capture.remembered_wrapper = wrapper;
++	g_object_add_weak_pointer(G_OBJECT(capture.remembered_wrapper), (gpointer *)&capture.remembered_wrapper);
++}
++
++static void sync_with_wrapper(WrapperWidget *candidate)
++{
++	if (candidate)
++		atl_pointer_capture_remember_view(candidate);
++	if (atl_capture_pending_timed_out(capture.view != NULL, capture.active, capture.lock_requested_at_us, g_get_monotonic_time(), PENDING_LOCK_TIMEOUT_US))
++		release_capture();
++	bool win_active = window && gtk_window_is_active(window);
++	enum atl_capture_action action = atl_capture_decide_sync(capture.view != NULL, capture.requested, win_active, roblox_mouse_behavior());
++	switch (action) {
++		case ATL_CAPTURE_NONE:
++			return;
++		case ATL_CAPTURE_RELEASE:
++			release_capture();
++			return;
++		case ATL_CAPTURE_PROMOTE:
++			capture.requested = true;
++			if (capture.active)
++				notify_capture_changed(true);
++			return;
++		case ATL_CAPTURE_DEMOTE:
++			capture.requested = false;
++			if (capture.active)
++				notify_capture_changed(false);
++			return;
++		case ATL_CAPTURE_LOCK_REQUESTED:
++		case ATL_CAPTURE_LOCK_FOLLOW: {
++			WrapperWidget *target = candidate ? candidate : capture.remembered_wrapper;
++			if (!target || !target->jobj || !gtk_widget_get_mapped(GTK_WIDGET(target)))
++				return;
++			JNIEnv *env = atl_push_local_frame();
++			if (wrapper_has_captured_listener(env, target) && ensure_globals()) {
++				if (lock_pointer(env, target->jobj))
++					capture.requested = (action == ATL_CAPTURE_LOCK_REQUESTED);
++			}
++			atl_pop_local_frame(env);
++			return;
++		}
++	}
++}
++
++static gboolean sync_timer_cb(gpointer user_data)
++{
++	atl_pointer_capture_sync();
++	if (capture.burst_ticks > 0)
++		capture.burst_ticks--;
++	if (!capture.view && capture.burst_ticks <= 0) {
++		capture.sync_timer_id = 0;
++		return G_SOURCE_REMOVE;
++	}
++	return G_SOURCE_CONTINUE;
++}
++
++static void start_sync_timer(void)
++{
++	if (!capture.sync_timer_id)
++		capture.sync_timer_id = g_timeout_add(SYNC_POLL_INTERVAL_MS, sync_timer_cb, NULL);
++}
++
++static void stop_sync_timer_if_idle(void)
++{
++	if (capture.sync_timer_id && !capture.view && capture.burst_ticks <= 0) {
++		g_source_remove(capture.sync_timer_id);
++		capture.sync_timer_id = 0;
++	}
++}
++
++bool atl_pointer_capture_active(void)
++{
++	return atl_capture_should_intercept(capture.view != NULL, capture.active);
++}
++
++void atl_pointer_capture_sync(void)
++{
++	sync_with_wrapper(NULL);
++}
++
++void atl_pointer_capture_schedule_sync(void)
++{
++	if (!capture.view && !capture.remembered_wrapper)
++		return;
++	capture.burst_ticks = SYNC_BURST_TICKS;
++	start_sync_timer();
++}
++
++void atl_pointer_capture_release(void)
++{
++	if (capture.view)
++		release_capture();
++}
++
++void atl_pointer_capture_follow_app(WrapperWidget *wrapper)
++{
++	if (!wrapper || !wrapper->jobj)
++		return;
++	JNIEnv *env = atl_push_local_frame();
++	if (wrapper_has_captured_listener(env, wrapper))
++		sync_with_wrapper(wrapper);
++	atl_pop_local_frame(env);
++}
++
++bool atl_pointer_capture_dispatch_button(JNIEnv *env, GdkEvent *event, bool pressed, int action_button, int button_state, int button_state_before)
++{
++	if (!capture.view || !capture.active)
++		return false;
++	ensure_jni_ids(env);
++	jlong time_ms = event ? (jlong)gdk_event_get_time(event) : (jlong)(g_get_monotonic_time() / 1000);
++	int rb_btn = roblox_action_button(action_button);
++	bool handled = false;
++	if (pressed) {
++		if (!button_state_before) {
++			jobject down = (*env)->NewObject(env, handle_cache.motion_event.class, handle_cache.motion_event.constructor_single,
++			                                 SOURCE_MOUSE_RELATIVE, ACTION_DOWN, time_ms, 0.0f, 0.0f, 0.0f, 0.0f);
++			(*env)->SetIntField(env, down, capture.button_state_field, button_state);
++			handled |= (*env)->CallBooleanMethod(env, capture.view, capture.dispatch_captured_method, down);
++			if ((*env)->ExceptionCheck(env))
++				atl_report_exception(env);
++			(*env)->DeleteLocalRef(env, down);
++		}
++		if (capture.view && capture.active) {
++			jobject press = (*env)->NewObject(env, handle_cache.motion_event.class, handle_cache.motion_event.constructor_single,
++			                                  SOURCE_MOUSE_RELATIVE, ACTION_BUTTON_PRESS, time_ms, 0.0f, 0.0f, 0.0f, 0.0f);
++			(*env)->SetIntField(env, press, capture.button_state_field, button_state);
++			(*env)->SetIntField(env, press, capture.action_button_field, rb_btn);
++			handled |= (*env)->CallBooleanMethod(env, capture.view, capture.dispatch_captured_method, press);
++			if ((*env)->ExceptionCheck(env))
++				atl_report_exception(env);
++			(*env)->DeleteLocalRef(env, press);
++		}
++	} else {
++		jobject rel = (*env)->NewObject(env, handle_cache.motion_event.class, handle_cache.motion_event.constructor_single,
++		                                SOURCE_MOUSE_RELATIVE, ACTION_BUTTON_RELEASE, time_ms, 0.0f, 0.0f, 0.0f, 0.0f);
++		(*env)->SetIntField(env, rel, capture.button_state_field, button_state);
++		(*env)->SetIntField(env, rel, capture.action_button_field, rb_btn);
++		handled |= (*env)->CallBooleanMethod(env, capture.view, capture.dispatch_captured_method, rel);
++		if ((*env)->ExceptionCheck(env))
++			atl_report_exception(env);
++		(*env)->DeleteLocalRef(env, rel);
++		if (!button_state && capture.view && capture.active) {
++			jobject up = (*env)->NewObject(env, handle_cache.motion_event.class, handle_cache.motion_event.constructor_single,
++			                               SOURCE_MOUSE_RELATIVE, ACTION_UP, time_ms, 0.0f, 0.0f, 0.0f, 0.0f);
++			(*env)->SetIntField(env, up, capture.button_state_field, button_state);
++			handled |= (*env)->CallBooleanMethod(env, capture.view, capture.dispatch_captured_method, up);
++			if ((*env)->ExceptionCheck(env))
++				atl_report_exception(env);
++			(*env)->DeleteLocalRef(env, up);
++		}
++	}
++	atl_pointer_capture_schedule_sync();
++	return handled;
++}
++
++bool atl_pointer_capture_dispatch_scroll(JNIEnv *env, GdkEvent *event, double dx, double dy)
++{
++	if (!capture.view || !capture.active)
++		return false;
++	ensure_jni_ids(env);
++	jobject motion_event = (*env)->NewObject(env, handle_cache.motion_event.class,
++	                                         handle_cache.motion_event.constructor_scroll,
++	                                         SOURCE_MOUSE_RELATIVE, ACTION_SCROLL,
++	                                         (jlong)gdk_event_get_time(event), 0.0f, 0.0f, 0.0f, 0.0f, (jfloat)dx, (jfloat)(-dy));
++	(*env)->SetIntField(env, motion_event, capture.button_state_field, atl_mouse_button_state());
++	bool handled = (*env)->CallBooleanMethod(env, capture.view, capture.dispatch_captured_method, motion_event);
++	if ((*env)->ExceptionCheck(env))
++		atl_report_exception(env);
++	(*env)->DeleteLocalRef(env, motion_event);
++	atl_pointer_capture_schedule_sync();
++	return handled;
++}
++
++JNIEXPORT void JNICALL Java_android_view_View_native_1setCapturedPointerListener(JNIEnv *env, jobject this, jlong widget_ptr, jboolean has_listener)
++{
++	if (!widget_ptr)
++		return;
++	GtkWidget *parent = gtk_widget_get_parent(GTK_WIDGET(_PTR(widget_ptr)));
++	if (!parent || !WRAPPER_IS_WIDGET(parent))
++		return;
++	WrapperWidget *wrapper = WRAPPER_WIDGET(parent);
++	if (has_listener) {
++		atl_pointer_capture_remember_view(wrapper);
++	} else if (capture.remembered_wrapper == wrapper) {
++		g_object_remove_weak_pointer(G_OBJECT(capture.remembered_wrapper), (gpointer *)&capture.remembered_wrapper);
++		capture.remembered_wrapper = NULL;
++	}
++}
++
++JNIEXPORT void JNICALL Java_android_view_View_native_1requestPointerCapture(JNIEnv *env, jobject this)
++{
++	jlong widget_ptr = _GET_LONG_FIELD(this, "widget");
++	if (widget_ptr) {
++		GtkWidget *parent = gtk_widget_get_parent(GTK_WIDGET(_PTR(widget_ptr)));
++		if (parent && WRAPPER_IS_WIDGET(parent))
++			atl_pointer_capture_remember_view(WRAPPER_WIDGET(parent));
++	}
++	if (!ensure_globals())
++		return;
++	if (!gtk_window_is_active(window)) {
++		atl_pointer_capture_schedule_sync();
++		return;
++	}
++	if (capture.view) {
++		if ((*env)->IsSameObject(env, capture.view, this)) {
++			if (!capture.requested) {
++				capture.requested = true;
++				if (capture.active)
++					notify_capture_changed(true);
++			}
++			return; // already captured or pending
++		}
++		release_capture();
++	}
++	if (lock_pointer(env, this))
++		capture.requested = true;
++}
++
++JNIEXPORT void JNICALL Java_android_view_View_native_1releasePointerCapture(JNIEnv *env, jobject this)
++{
++	if (!capture.view || !capture.requested || !(*env)->IsSameObject(env, capture.view, this))
++		return;
++	if (roblox_mouse_behavior() == ROBLOX_MOUSE_LOCK_CURRENT_POSITION) {
++		/* Keep the Wayland lock active for right-drag while dropping Java's pointer capture flag. */
++		capture.requested = false;
++		if (capture.active)
++			notify_capture_changed(false);
++		return;
++	}
++	release_capture();
++}
+diff --git a/src/api-impl-jni/views/pointer_capture.h b/src/api-impl-jni/views/pointer_capture.h
+new file mode 100644
+index 00000000..b53dbe07
+--- /dev/null
++++ b/src/api-impl-jni/views/pointer_capture.h
+@@ -0,0 +1,31 @@
++#ifndef POINTER_CAPTURE_H
++#define POINTER_CAPTURE_H
++
++#include <gtk/gtk.h>
++#include <jni.h>
++#include <stdbool.h>
++
++#include "../widgets/WrapperWidget.h"
++
++bool atl_pointer_capture_active(void);
++void atl_pointer_capture_remember_view(WrapperWidget *wrapper);
++void atl_pointer_capture_follow_app(WrapperWidget *wrapper);
++void atl_pointer_capture_sync(void);
++void atl_pointer_capture_schedule_sync(void);
++void atl_pointer_capture_release(void);
++bool atl_pointer_capture_dispatch_button(JNIEnv *env, GdkEvent *event, bool pressed, int action_button, int button_state, int button_state_before);
++bool atl_pointer_capture_dispatch_scroll(JNIEnv *env, GdkEvent *event, double dx, double dy);
++
++/* Cursor helpers shared between View, SurfaceView, Activity, and pointer capture */
++GdkCursor *atl_blank_cursor(void);
++bool atl_hide_cursor_enabled(void);
++void atl_cursor_init_window(GtkWindow *win);
++void atl_cursor_set_captured(bool captured);
++void atl_cursor_reset_window_content(void);
++
++/* Mouse state helpers in android_view_View.c used during window-level pointer capture */
++int atl_mouse_button_state(void);
++bool atl_mouse_handle_captured_event(GdkEvent *event);
++void atl_mouse_release_held_buttons(void);
++
++#endif
+diff --git a/src/api-impl-jni/views/pointer_capture_logic.h b/src/api-impl-jni/views/pointer_capture_logic.h
+new file mode 100644
+index 00000000..63a242fd
+--- /dev/null
++++ b/src/api-impl-jni/views/pointer_capture_logic.h
+@@ -0,0 +1,108 @@
++#ifndef POINTER_CAPTURE_LOGIC_H
++#define POINTER_CAPTURE_LOGIC_H
++
++#include <math.h>
++#include <stdbool.h>
++
++#include "../app_quirks/roblox.h"
++
++struct atl_rel_accum {
++	double rem_x;
++	double rem_y;
++};
++
++static inline void atl_rel_accum_reset(struct atl_rel_accum *accum)
++{
++	accum->rem_x = 0.0;
++	accum->rem_y = 0.0;
++}
++
++/* Accumulates fractional relative pointer deltas and emits whole-pixel increments (trunc toward
++ * zero) so engines that truncate deltas to int32 (such as Roblox's cvttps2dq) never lose slow
++ * sub-pixel mouse motion. Returns true if a non-zero integer delta is ready to emit. */
++static inline bool atl_rel_accum_step(struct atl_rel_accum *accum, double dx, double dy, float *out_dx, float *out_dy)
++{
++	double acc_x = accum->rem_x + dx;
++	double acc_y = accum->rem_y + dy;
++	double emit_x = trunc(acc_x);
++	double emit_y = trunc(acc_y);
++	accum->rem_x = acc_x - emit_x;
++	accum->rem_y = acc_y - emit_y;
++	*out_dx = (float)emit_x;
++	*out_dy = (float)emit_y;
++	return emit_x != 0.0 || emit_y != 0.0;
++}
++
++/* Clamps pointer coordinates strictly inside [0, width - 1] x [0, height - 1] when bounds are
++ * known so apps checking 0 <= x < W && 0 <= y < H (such as Roblox's isInsideViewport before
++ * LockCenter) never reject subsequent locked-center mouse moves. */
++static inline void atl_clamp_to_viewport(double *x, double *y, int width, int height)
++{
++	if (width > 0) {
++		double max_x = (double)(width - 1);
++		if (*x < 0.0)
++			*x = 0.0;
++		else if (*x > max_x)
++			*x = max_x;
++	}
++	if (height > 0) {
++		double max_y = (double)(height - 1);
++		if (*y < 0.0)
++			*y = 0.0;
++		else if (*y > max_y)
++			*y = max_y;
++	}
++}
++
++enum atl_capture_action {
++	ATL_CAPTURE_NONE = 0,
++	ATL_CAPTURE_LOCK_REQUESTED, /* acquire lock with requested=true (LockCenter) */
++	ATL_CAPTURE_LOCK_FOLLOW,    /* acquire lock with requested=false (LockCurrentPosition) */
++	ATL_CAPTURE_PROMOTE,        /* already locked: requested false -> true */
++	ATL_CAPTURE_DEMOTE,         /* already locked: requested true -> false */
++	ATL_CAPTURE_RELEASE,        /* release active/pending lock */
++};
++
++static inline enum atl_capture_action atl_capture_decide_sync(bool has_view, bool requested, bool window_active, enum roblox_mouse_behavior behavior)
++{
++	if (behavior == ROBLOX_MOUSE_UNKNOWN)
++		return ATL_CAPTURE_NONE;
++	if (!window_active || behavior == ROBLOX_MOUSE_DEFAULT)
++		return has_view ? ATL_CAPTURE_RELEASE : ATL_CAPTURE_NONE;
++	if (behavior == ROBLOX_MOUSE_LOCK_CENTER) {
++		if (!has_view)
++			return ATL_CAPTURE_LOCK_REQUESTED;
++		return requested ? ATL_CAPTURE_NONE : ATL_CAPTURE_PROMOTE;
++	}
++	if (behavior == ROBLOX_MOUSE_LOCK_CURRENT_POSITION) {
++		if (!has_view)
++			return ATL_CAPTURE_LOCK_FOLLOW;
++		return requested ? ATL_CAPTURE_DEMOTE : ATL_CAPTURE_NONE;
++	}
++	return ATL_CAPTURE_NONE;
++}
++
++/* Only intercept window pointer events once the compositor has actually granted the lock;
++ * while a lock is merely pending (has_view && !active), swallowing events freezes all mouse
++ * input including window controls if the compositor defers or refuses the lock. */
++static inline bool atl_capture_should_intercept(bool has_view, bool active)
++{
++	return has_view && active;
++}
++
++/* Detects a pointer lock request that never received Wayland's locked event. */
++static inline bool atl_capture_pending_timed_out(bool has_view, bool active, long long requested_at_us, long long now_us, long long timeout_us)
++{
++	return has_view && !active && requested_at_us > 0 && (now_us - requested_at_us) >= timeout_us;
++}
++
++/* Picks compositor-scaled (accelerated) relative motion by default so captured look speed
++ * matches the desktop cursor and user pointer settings (matching SDL/Sober on Wayland).
++ * Raw unaccelerated counts remain available when raw_mode (ATL_RAW_MOUSE=1) is requested. */
++static inline void atl_capture_select_motion(double dx, double dy, double dx_unaccel, double dy_unaccel, bool raw_mode, double *out_x, double *out_y)
++{
++	*out_x = raw_mode ? dx_unaccel : dx;
++	*out_y = raw_mode ? dy_unaccel : dy;
++}
++
++#endif

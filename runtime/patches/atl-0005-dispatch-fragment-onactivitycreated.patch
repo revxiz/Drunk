@@ -1,0 +1,346 @@
+diff --git a/src/api-impl-jni/handle_cache.c b/src/api-impl-jni/handle_cache.c
+index a9712389..5026cfea 100644
+--- a/src/api-impl-jni/handle_cache.c
++++ b/src/api-impl-jni/handle_cache.c
+@@ -6,8 +6,9 @@ void set_up_handle_cache(JNIEnv *env)
+ {
+ 	handle_cache.activity.class = _REF((*env)->FindClass(env, "android/app/Activity"));
+ 	if ((*env)->ExceptionCheck(env))
+-		(*env)->ExceptionDescribe(env);
++		atl_report_exception(env);
+ 	handle_cache.activity.onCreate = _METHOD(handle_cache.activity.class, "onCreate", "(Landroid/os/Bundle;)V");
++	handle_cache.activity.dispatchActivityCreated = _METHOD(handle_cache.activity.class, "dispatchActivityCreated", "(Landroid/os/Bundle;)V");
+ 	handle_cache.activity.onPostCreate = _METHOD(handle_cache.activity.class, "onPostCreate", "(Landroid/os/Bundle;)V");
+ 	handle_cache.activity.onStart = _METHOD(handle_cache.activity.class, "onStart", "()V");
+ 	handle_cache.activity.onWindowFocusChanged = _METHOD(handle_cache.activity.class, "onWindowFocusChanged", "(Z)V");
+@@ -17,11 +18,12 @@ void set_up_handle_cache(JNIEnv *env)
+ 	handle_cache.activity.onStop = _METHOD(handle_cache.activity.class, "onStop", "()V");
+ 	handle_cache.activity.onPause = _METHOD(handle_cache.activity.class, "onPause", "()V");
+ 	handle_cache.activity.onBackPressed = _METHOD(handle_cache.activity.class, "onBackPressed", "()V");
++	handle_cache.activity.dispatchKeyEvent = _METHOD(handle_cache.activity.class, "dispatchKeyEvent", "(Landroid/view/KeyEvent;)Z");
+ 	handle_cache.activity.onNewIntent = _METHOD(handle_cache.activity.class, "onNewIntent", "(Landroid/content/Intent;)V");
+ 
+ 	handle_cache.attribute_set.class = _REF((*env)->FindClass(env, "android/util/AttributeSet"));
+ 	if ((*env)->ExceptionCheck(env))
+-		(*env)->ExceptionDescribe(env);
++		atl_report_exception(env);
+ 	handle_cache.attribute_set.getAttributeValue_string = _METHOD(handle_cache.attribute_set.class, "getAttributeValue", "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;");
+ 	handle_cache.attribute_set.getAttributeValue_int = _METHOD(handle_cache.attribute_set.class, "getAttributeIntValue", "(Ljava/lang/String;Ljava/lang/String;I)I");
+ 
+@@ -55,10 +57,10 @@ void set_up_handle_cache(JNIEnv *env)
+ 
+ 	handle_cache.view.class = _REF((*env)->FindClass(env, "android/view/View"));
+ 	if ((*env)->ExceptionCheck(env))
+-		(*env)->ExceptionDescribe(env);
++		atl_report_exception(env);
+ 	handle_cache.view.setLayoutParams = _METHOD(handle_cache.view.class, "setLayoutParams", "(Landroid/view/ViewGroup$LayoutParams;)V");
+ 	if ((*env)->ExceptionCheck(env))
+-		(*env)->ExceptionDescribe(env);
++		atl_report_exception(env);
+ 	handle_cache.view.onDraw = _METHOD(handle_cache.view.class, "onDraw", "(Landroid/graphics/Canvas;)V");
+ 	handle_cache.view.dispatchDraw = _METHOD(handle_cache.view.class, "dispatchDraw", "(Landroid/graphics/Canvas;)V");
+ 	handle_cache.view.draw = _METHOD(handle_cache.view.class, "draw", "(Landroid/graphics/Canvas;)V");
+@@ -71,6 +73,9 @@ void set_up_handle_cache(JNIEnv *env)
+ 	handle_cache.view.setMeasuredDimension = _METHOD(handle_cache.view.class, "setMeasuredDimension", "(II)V");
+ 	handle_cache.view.onGenericMotionEvent = _METHOD(handle_cache.view.class, "onGenericMotionEvent", "(Landroid/view/MotionEvent;)Z");
+ 	handle_cache.view.dispatchGenericMotionEvent = _METHOD(handle_cache.view.class, "dispatchGenericMotionEvent", "(Landroid/view/MotionEvent;)Z");
++	handle_cache.view.onResolvePointerIcon = _METHOD(handle_cache.view.class, "onResolvePointerIcon", "(Landroid/view/MotionEvent;I)Landroid/view/PointerIcon;");
++	handle_cache.view.updatePointerIcon = _METHOD(handle_cache.view.class, "updatePointerIcon", "(Landroid/view/MotionEvent;)V");
++	handle_cache.view.refreshPointerIcon = _METHOD(handle_cache.view.class, "refreshPointerIcon", "()V");
+ 	handle_cache.view.computeScroll = _METHOD(handle_cache.view.class, "computeScroll", "()V");
+ 	handle_cache.view.getScrollX = _METHOD(handle_cache.view.class, "getScrollX", "()I");
+ 	handle_cache.view.getScrollY = _METHOD(handle_cache.view.class, "getScrollY", "()I");
+@@ -100,10 +105,10 @@ void set_up_handle_cache(JNIEnv *env)
+ 
+ 	handle_cache.context.class = _REF((*env)->FindClass(env, "android/content/Context"));
+ 	if ((*env)->ExceptionCheck(env))
+-		(*env)->ExceptionDescribe(env);
++		atl_report_exception(env);
+ 	handle_cache.context.get_package_name = _METHOD(handle_cache.context.class, "getPackageName", "()Ljava/lang/String;");
+ 	if ((*env)->ExceptionCheck(env))
+-		(*env)->ExceptionDescribe(env);
++		atl_report_exception(env);
+ 	handle_cache.context.sendBroadcast = _METHOD(handle_cache.context.class, "sendBroadcast", "(Landroid/content/Intent;)V");
+ 	handle_cache.context.startActivity = _METHOD(handle_cache.context.class, "startActivity", "(Landroid/content/Intent;)V");
+ 	handle_cache.context.resolveActivityInternal = _STATIC_METHOD(handle_cache.context.class, "resolveActivityInternal", "(Landroid/content/Intent;)Landroid/app/Activity;");
+@@ -118,7 +123,7 @@ void set_up_handle_cache(JNIEnv *env)
+ 	handle_cache.looper.prepareMainLooper = _STATIC_METHOD(handle_cache.looper.class, "prepareMainLooper", "()V");
+ 
+ 	handle_cache.key_event.class = _REF((*env)->FindClass(env, "android/view/KeyEvent"));
+-	handle_cache.key_event.constructor = _METHOD(handle_cache.key_event.class, "<init>", "(JJIIII)V");
++	handle_cache.key_event.constructor = _METHOD(handle_cache.key_event.class, "<init>", "(JJIIIIIIII)V");
+ 
+ 	handle_cache.drawable.class = _REF((*env)->FindClass(env, "android/graphics/drawable/Drawable"));
+ 	handle_cache.drawable.draw = _METHOD(handle_cache.drawable.class, "draw", "(Landroid/graphics/Canvas;)V");
+@@ -139,7 +144,10 @@ void set_up_handle_cache(JNIEnv *env)
+ 	handle_cache.webview.class = _REF((*env)->FindClass(env, "android/webkit/WebView"));
+ 	handle_cache.webview.internalGetAssetManager = _METHOD(handle_cache.webview.class, "internalGetAssetManager", "()Landroid/content/res/AssetManager;");
+ 	handle_cache.webview.internalLoadChanged = _METHOD(handle_cache.webview.class, "internalLoadChanged", "(ILjava/lang/String;)V");
+-	handle_cache.webview.internalShouldOverrideUrlLoading = _METHOD(handle_cache.webview.class, "internalShouldOverrideUrlLoading", "(Ljava/lang/String;)Z");
++	handle_cache.webview.internalShouldOverrideUrlLoading = _METHOD(handle_cache.webview.class, "internalShouldOverrideUrlLoading", "(Ljava/lang/String;ZZLjava/lang/String;)Z");
++	handle_cache.webview.internalLoadFailed = _METHOD(handle_cache.webview.class, "internalLoadFailed", "(Ljava/lang/String;ILjava/lang/String;)V");
++	handle_cache.webview.internalCallJavascriptInterface = _METHOD(handle_cache.webview.class, "internalCallJavascriptInterface", "(Ljava/lang/String;)Ljava/lang/String;");
++	handle_cache.webview.internalDeliverJavascriptResult = _METHOD(handle_cache.webview.class, "internalDeliverJavascriptResult", "(Landroid/webkit/ValueCallback;Ljava/lang/String;)V");
+ 
+ 	handle_cache.canvas.class = _REF((*env)->FindClass(env, "android/graphics/Canvas"));
+ 	handle_cache.canvas.drawText = _METHOD(handle_cache.canvas.class, "drawText", "(Ljava/lang/CharSequence;IIFFLandroid/graphics/Paint;)V");
+diff --git a/src/api-impl-jni/handle_cache.h b/src/api-impl-jni/handle_cache.h
+index bf8fbeab..458d0954 100644
+--- a/src/api-impl-jni/handle_cache.h
++++ b/src/api-impl-jni/handle_cache.h
+@@ -4,6 +4,7 @@ struct handle_cache {
+ 	struct {
+ 		jclass class;
+ 		jmethodID onCreate;
++		jmethodID dispatchActivityCreated;
+ 		jmethodID onPostCreate;
+ 		jmethodID onStart;
+ 		jmethodID onResume;
+@@ -13,6 +14,7 @@ struct handle_cache {
+ 		jmethodID onStop;
+ 		jmethodID onPause;
+ 		jmethodID onBackPressed;
++		jmethodID dispatchKeyEvent;
+ 		jmethodID onNewIntent;
+ 	} activity;
+ 	struct {
+@@ -70,6 +72,9 @@ struct handle_cache {
+ 		jmethodID setMeasuredDimension;
+ 		jmethodID onGenericMotionEvent;
+ 		jmethodID dispatchGenericMotionEvent;
++		jmethodID onResolvePointerIcon;
++		jmethodID updatePointerIcon;
++		jmethodID refreshPointerIcon;
+ 		jmethodID computeScroll;
+ 		jmethodID getScrollX;
+ 		jmethodID getScrollY;
+@@ -142,6 +147,9 @@ struct handle_cache {
+ 		jmethodID internalGetAssetManager;
+ 		jmethodID internalLoadChanged;
+ 		jmethodID internalShouldOverrideUrlLoading;
++		jmethodID internalLoadFailed;
++		jmethodID internalCallJavascriptInterface;
++		jmethodID internalDeliverJavascriptResult;
+ 	} webview;
+ 	struct {
+ 		jclass class;
+diff --git a/src/api-impl/android/app/Activity.java b/src/api-impl/android/app/Activity.java
+index cefdfe03..8f1ccb8c 100644
+--- a/src/api-impl/android/app/Activity.java
++++ b/src/api-impl/android/app/Activity.java
+@@ -38,7 +38,7 @@ import java.util.HashMap;
+ import java.util.List;
+ import java.util.Map;
+ 
+-public class Activity extends ContextThemeWrapper implements Window.Callback, LayoutInflater.Factory2 {
++public class Activity extends ContextThemeWrapper implements Window.Callback, KeyEvent.Callback, LayoutInflater.Factory2 {
+ 	private final static String TAG = "Activity";
+ 
+ 	public static final int RESULT_CANCELED = 0;
+@@ -154,6 +154,12 @@ public class Activity extends ContextThemeWrapper implements Window.Callback, La
+ 		return;
+ 	}
+ 
++	void dispatchActivityCreated(Bundle savedInstanceState) {
++		for (Fragment fragment : fragments) {
++			fragment.onActivityCreated(savedInstanceState);
++		}
++	}
++
+ 	protected void onPostCreate(Bundle savedInstanceState) {
+ 		Slog.i(TAG, "- onPostCreate - yay!");
+ 		return;
+@@ -236,6 +242,33 @@ public class Activity extends ContextThemeWrapper implements Window.Callback, La
+ 	public void onConfigurationChanged(Configuration newConfig) {
+ 	}
+ 
++	// called by native code when the toplevel window changed size. On Android, resizing a
++	// freeform window updates the display metrics and delivers a configuration change.
++	void internalWindowResized(int width, int height) {
++		android.util.Slog.i("Activity", "window resized to " + width + "x" + height + ", delivering configuration change");
++		android.view.Display.window_width = width;
++		android.view.Display.window_height = height;
++		android.content.res.Resources resources = getResources();
++		android.util.DisplayMetrics metrics = resources.getDisplayMetrics();
++		metrics.widthPixels = width;
++		metrics.heightPixels = height;
++		Configuration config = new Configuration(resources.getConfiguration());
++		float density = metrics.density > 0 ? metrics.density : 1;
++		config.screenWidthDp = (int)(width / density);
++		config.screenHeightDp = (int)(height / density);
++		config.smallestScreenWidthDp = Math.min(config.screenWidthDp, config.screenHeightDp);
++		config.orientation = width > height ? Configuration.ORIENTATION_LANDSCAPE
++		                   : width < height ? Configuration.ORIENTATION_PORTRAIT
++		                                    : Configuration.ORIENTATION_SQUARE;
++		resources.updateConfiguration(config, metrics);
++		Application application = getApplication();
++		if (application != null && application.getResources() != resources)
++			application.getResources().updateConfiguration(config, metrics);
++		if (application != null)
++			application.onConfigurationChanged(config);
++		onConfigurationChanged(config);
++	}
++
+ 	public void onLowMemory() {
+ 	}
+ 
+@@ -639,14 +672,59 @@ public class Activity extends ContextThemeWrapper implements Window.Callback, La
+ 		finish();
+ 	}
+ 
++	/* called from native code with the key events of this activity's window */
+ 	public boolean dispatchKeyEvent(KeyEvent event) {
++		onUserInteraction();
++		Window win = getWindow();
++		if (win.superDispatchKeyEvent(event))
++			return true;
++		View decor = win.getDecorView();
++		return event.dispatch(this, decor != null ? decor.getKeyDispatcherState() : null, this);
++	}
++
++	public void onUserInteraction() {}
++
++	public boolean onKeyDown(int keyCode, KeyEvent event) {
++		if (keyCode == KeyEvent.KEYCODE_BACK) {
++			event.startTracking();
++			return true;
++		}
++		return false;
++	}
++
++	public boolean onKeyUp(int keyCode, KeyEvent event) {
++		if (keyCode == KeyEvent.KEYCODE_BACK && event.isTracking() && !event.isCanceled()) {
++			onBackPressed();
++			return true;
++		}
++		return false;
++	}
++
++	public boolean onKeyLongPress(int keyCode, KeyEvent event) {
++		return false;
++	}
++
++	public boolean onKeyMultiple(int keyCode, int repeatCount, KeyEvent event) {
+ 		return false;
+ 	}
+ 
+-	public void requestPermissions(String[] permissions, int requestCode) {
+-		Slog.w(TAG, "requestPermissions(" + Arrays.toString(permissions) + "): not handled");
++	/* there is no permission dialog; answer with what the package manager already grants, as Android
++	 * does for permissions that need no prompt, so callers waiting for the result don't wait forever */
++	public void requestPermissions(final String[] permissions, final int requestCode) {
++		final int[] results = new int[permissions.length];
++		for (int i = 0; i < permissions.length; i++)
++			results[i] = checkSelfPermission(permissions[i]);
++		Slog.i(TAG, "requestPermissions(" + Arrays.toString(permissions) + "): " + Arrays.toString(results));
++		new Handler(Looper.getMainLooper()).post(new Runnable() {
++			@Override
++			public void run() {
++				onRequestPermissionsResult(requestCode, permissions, results);
++			}
++		});
+ 	}
+ 
++	public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {}
++
+ 	public boolean shouldShowRequestPermissionRationale(String permission) {
+ 		return true;
+ 	}
+@@ -674,4 +752,83 @@ public class Activity extends ContextThemeWrapper implements Window.Callback, La
+ 	public void setExitSharedElementCallback(SharedElementCallback callback) {}
+ 
+ 	public void setEnterSharedElementCallback(SharedElementCallback callback) {}
++
++	public void addContentView(View view, ViewGroup.LayoutParams params) {
++		ViewGroup content = (ViewGroup)getWindow().getDecorView();
++		content.addView(view, params);
++	}
++
++	public boolean onKeyShortcut(int keyCode, KeyEvent event) {
++		return false;
++	}
++
++	public boolean dispatchKeyShortcutEvent(KeyEvent event) {
++		return onKeyShortcut(event.getKeyCode(), event);
++	}
++
++	public void dump(String prefix, java.io.FileDescriptor fd, java.io.PrintWriter writer, String[] args) {
++		writer.println(prefix + getClass().getName());
++	}
++
++	public void finishAndRemoveTask() {
++		finish();
++	}
++
++	public void onCreateContextMenu(android.view.ContextMenu menu, View v, android.view.ContextMenu.ContextMenuInfo menuInfo) {}
++
++	public View onCreateView(String name, Context context, AttributeSet attrs) {
++		return null;
++	}
++
++	public void onMultiWindowModeChanged(boolean isInMultiWindowMode, Configuration newConfig) {
++		onMultiWindowModeChanged(isInMultiWindowMode);
++	}
++
++	public void onMultiWindowModeChanged(boolean isInMultiWindowMode) {}
++
++	public void onPictureInPictureModeChanged(boolean isInPictureInPictureMode, Configuration newConfig) {
++		onPictureInPictureModeChanged(isInPictureInPictureMode);
++	}
++
++	public void onPictureInPictureModeChanged(boolean isInPictureInPictureMode) {}
++
++	public void onTitleChanged(CharSequence title, int color) {}
++
++	public void onTrimMemory(int level) {}
++
++	public void onUserLeaveHint() {}
++
++	public void openOptionsMenu() {}
++
++	public boolean navigateUpTo(Intent upIntent) {
++		finish();
++		return true;
++	}
++
++	public boolean shouldUpRecreateTask(Intent targetIntent) {
++		return false;
++	}
++
++	public void setShowWhenLocked(boolean showWhenLocked) {}
++
++	public void setTurnScreenOn(boolean turnScreenOn) {}
++
++	public void setInheritShowWhenLocked(boolean inheritShowWhenLocked) {}
++
++	public void setRecentsScreenshotEnabled(boolean enabled) {}
++
++	public void startIntentSenderForResult(android.content.IntentSender intent, int requestCode, Intent fillInIntent, int flagsMask, int flagsValues, int extraFlags) {
++		startIntentSenderForResult(intent, requestCode, fillInIntent, flagsMask, flagsValues, extraFlags, null);
++	}
++
++	/* nothing can run another app's PendingIntent here: report a cancelled result like a dismissed sender */
++	public void startIntentSenderForResult(android.content.IntentSender intent, final int requestCode, Intent fillInIntent, int flagsMask, int flagsValues, int extraFlags, android.os.Bundle options) {
++		Slog.w(TAG, "startIntentSenderForResult(" + intent + "): not supported, cancelling");
++		new Handler(Looper.getMainLooper()).post(new Runnable() {
++			@Override
++			public void run() {
++				onActivityResult(requestCode, RESULT_CANCELED, null);
++			}
++		});
++	}
+ }
+diff --git a/src/api-impl/android/app/Fragment.java b/src/api-impl/android/app/Fragment.java
+index 2922c10a..798bf1ca 100644
+--- a/src/api-impl/android/app/Fragment.java
++++ b/src/api-impl/android/app/Fragment.java
+@@ -9,6 +9,9 @@ public class Fragment {
+ 	public void onCreate(Bundle savedInstanceState) {
+ 	}
+ 
++	public void onActivityCreated(Bundle savedInstanceState) {
++	}
++
+ 	public void onStart() {
+ 	}
+ 

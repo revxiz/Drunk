@@ -1,0 +1,374 @@
+diff --git a/src/api-impl/android/webkit/CookieManager.java b/src/api-impl/android/webkit/CookieManager.java
+index 5e903784..d81a5710 100644
+--- a/src/api-impl/android/webkit/CookieManager.java
++++ b/src/api-impl/android/webkit/CookieManager.java
+@@ -2,11 +2,205 @@ package android.webkit;
+ 
+ import android.atl.ATLLoadedApp;
+ import android.content.Context;
++import android.os.Handler;
++import android.os.Looper;
++import android.util.Slog;
++import android.os.Environment;
+ import android.webkit.WebView;
++import java.io.BufferedInputStream;
++import java.io.BufferedOutputStream;
++import java.io.DataInputStream;
++import java.io.DataOutputStream;
++import java.io.EOFException;
++import java.io.File;
++import java.io.FileInputStream;
++import java.io.FileNotFoundException;
++import java.io.FileOutputStream;
++import java.io.IOException;
++import java.net.CookiePolicy;
++import java.net.HttpCookie;
++import java.net.URI;
++import java.net.URISyntaxException;
++import java.util.ArrayList;
++import java.util.Collections;
++import java.util.HashMap;
++import java.util.LinkedHashSet;
++import java.util.List;
++import java.util.Map;
++import java.util.Set;
+ 
++/**
++ * Cookie jar with the android.webkit.CookieManager API. Parsing, domain
++ * defaults and expiry come from libcore's java.net.CookieManager. Like Android's
++ * WebView, the jar (session cookies included) persists across runs: it is saved
++ * to app_webview/cookies in the app data dir after every change. A cookie is
++ * keyed by (name, site, path) the way Chromium keys them, so a re-issued token
++ * replaces the one it rotates out. Cookies are not shared with WebKitGTK.
++ */
+ public class CookieManager {
++	private static final String TAG = "CookieManager";
+ 
+-	public static CookieManager getInstance() {
++	private static CookieManager instance;
++
++	private static final int FILE_VERSION = 1;
++
++	private final java.net.CookieManager jar = new java.net.CookieManager(null, CookiePolicy.ACCEPT_ALL);
++	// HttpCookie keeps its creation time private; it is needed to save the remaining max-age
++	private final Map<HttpCookie, Long> created_at = new HashMap<>();
++	// The URL a cookie arrived from, which is what the file format records per cookie.
++	// InMemoryCookieStore.getURIs() hands back http:// for every host and get(uri)
++	// then hides Secure cookies behind its secure check, so the store cannot tell us
++	// this: a cookie we could read back would be written out with no origin.
++	private final Map<HttpCookie, URI> home = new HashMap<>();
++	private final File file = new File(Environment.getExternalStorageDirectory(), "app_webview/cookies");
++	private boolean accept_cookie = true;
++
++	private CookieManager() {
++		load();
++	}
++
++	private void load() {
++		try (DataInputStream in = new DataInputStream(new BufferedInputStream(new FileInputStream(file)))) {
++			if (in.readInt() != FILE_VERSION)
++				throw new IOException("unknown version");
++			long now = System.currentTimeMillis();
++			while (true) {
++				String uri;
++				try {
++					uri = in.readUTF();
++				} catch (EOFException e) {
++					break;
++				}
++				HttpCookie cookie = new HttpCookie(in.readUTF(), in.readUTF());
++				cookie.setDomain(nullIfEmpty(in.readUTF()));
++				cookie.setPath(nullIfEmpty(in.readUTF()));
++				cookie.setSecure(in.readBoolean());
++				cookie.setHttpOnly(in.readBoolean());
++				cookie.setVersion(in.readInt());
++				long expires_at = in.readLong();
++				if (expires_at != -1) {
++					if (expires_at <= now)
++						continue;
++					cookie.setMaxAge((expires_at - now) / 1000);
++				}
++				jar.getCookieStore().add(new URI(uri), cookie);
++				created_at.put(cookie, now);
++				home.put(cookie, new URI(uri));
++			}
++			replace_duplicates(Collections.<String>emptySet());
++		} catch (FileNotFoundException e) {
++		} catch (IOException | URISyntaxException | IllegalArgumentException e) {
++			Slog.w(TAG, "load: discarding " + file + ": " + e);
++		}
++	}
++
++	private void save() {
++		long now = System.currentTimeMillis();
++		File tmp = new File(file.getPath() + ".tmp");
++		file.getParentFile().mkdirs();
++		Map<HttpCookie, Long> live = new HashMap<>();
++		try (DataOutputStream out = new DataOutputStream(new BufferedOutputStream(new FileOutputStream(tmp)))) {
++			out.writeInt(FILE_VERSION);
++			// Deliberately not getURIs()+get(uri): the store reports every host as
++			// http:// and hides Secure cookies behind an http URI, so a Cookie header
++			// the app can read back would be saved without its .ROBLOSECURITY and the
++			// next start would have nothing to restore.
++			for (HttpCookie cookie : jar.getCookieStore().getCookies()) {
++				if (cookie.hasExpired() || live.containsKey(cookie))
++					continue;
++				URI uri = origin(cookie);
++				if (uri == null)
++					continue;
++				long created = created_at.getOrDefault(cookie, now);
++				live.put(cookie, created);
++				out.writeUTF(uri.toString());
++				out.writeUTF(cookie.getName());
++				out.writeUTF(cookie.getValue());
++				out.writeUTF(emptyIfNull(cookie.getDomain()));
++				out.writeUTF(emptyIfNull(cookie.getPath()));
++				out.writeBoolean(cookie.getSecure());
++				out.writeBoolean(cookie.isHttpOnly());
++				out.writeInt(cookie.getVersion());
++				out.writeLong(cookie.getMaxAge() == -1 ? -1 : created + cookie.getMaxAge() * 1000);
++			}
++		} catch (IOException e) {
++			Slog.e(TAG, "save: could not write " + tmp + ": " + e);
++			return;
++		}
++		if (!tmp.renameTo(file)) {
++			Slog.e(TAG, "save: could not rename " + tmp + " to " + file);
++			return;
++		}
++		created_at.keySet().retainAll(live.keySet());
++		home.keySet().retainAll(live.keySet());
++	}
++
++	private static String nullIfEmpty(String s) {
++		return s.isEmpty() ? null : s;
++	}
++
++	private static String emptyIfNull(String s) {
++		return s == null ? "" : s;
++	}
++
++	/** The URL to write for a cookie in the file; null when it can't be attributed. */
++	private URI origin(HttpCookie cookie) {
++		URI uri = home.get(cookie);
++		if (uri != null)
++			return uri;
++		String domain = domain_key(cookie);
++		return domain.isEmpty() ? null : URI.create("https://" + domain + "/");
++	}
++
++	// "roblox.com" and ".roblox.com" are one site: Chromium stores a cookie under
++	// (name, domain-without-dot, path) and re-issuing .ROBLOSECURITY therefore
++	// replaces it. java.net.InMemoryCookieStore buckets on the raw Domain string,
++	// so both survive and getCookie() sends the name twice with two different
++	// tokens. Roblox rotates the token on use, so one of them is always dead, the
++	// server authenticates the dead one and answers 401, and the app reacts by
++	// logging itself out and exiting. Keeping one cookie per site fixes it.
++	private static String domain_key(HttpCookie cookie) {
++		String domain = cookie.getDomain();
++		if (domain == null)
++			return "";
++		domain = domain.toLowerCase();
++		return domain.startsWith(".") ? domain.substring(1) : domain;
++	}
++
++	private static String triple_key(HttpCookie cookie) {
++		return cookie.getName() + '\0' + domain_key(cookie) + '\0' + emptyIfNull(cookie.getPath());
++	}
++
++	/** Drops every cookie that a later one with the same (name, site, path) replaces. */
++	private void replace_duplicates(Set<String> just_set) {
++		Map<String, HttpCookie> kept = new HashMap<>();
++		List<HttpCookie> dropped = new ArrayList<>();
++		for (HttpCookie cookie : jar.getCookieStore().getCookies()) {
++			HttpCookie other = kept.get(triple_key(cookie));
++			if (other == null) {
++				kept.put(triple_key(cookie), cookie);
++				continue;
++			}
++			HttpCookie winner = prefer(cookie, other, just_set);
++			kept.put(triple_key(cookie), winner);
++			dropped.add(winner == other ? cookie : other);
++		}
++		for (HttpCookie cookie : dropped)
++			for (URI uri : jar.getCookieStore().getURIs())
++				if (jar.getCookieStore().remove(uri, cookie))
++					break;
++	}
++
++	/** The value that just arrived from the server, else the one set most recently. */
++	private HttpCookie prefer(HttpCookie a, HttpCookie b, Set<String> just_set) {
++		boolean a_fresh = just_set.contains(a.getName() + '\0' + a.getValue());
++		boolean b_fresh = just_set.contains(b.getName() + '\0' + b.getValue());
++		if (a_fresh != b_fresh)
++			return a_fresh ? a : b;
++		return created_at.getOrDefault(a, 0L) > created_at.getOrDefault(b, 0L) ? a : b;
++	}
++
++	public static synchronized CookieManager getInstance() {
+ 		// HACK: disable NewPipe's WebView based PoToken generator for now
+ 		if (ATLLoadedApp.getPrimaryApplication().pkg.packageName.equals("org.schabi.newpipe")) {
+ 			throw new RuntimeException("CookieManager not yet fully implemented");
+@@ -17,28 +211,140 @@ public class CookieManager {
+ 			throw new RuntimeException("CookieManager not yet fully implemented");
+ 		} catch (ClassNotFoundException e) {
+ 		}
+-		return new CookieManager();
++		if (instance == null)
++			instance = new CookieManager();
++		return instance;
+ 	}
+ 
+-	public void removeAllCookies(ValueCallback callback) {}
++	private static URI toUri(String url) throws URISyntaxException {
++		URI uri = new URI(url);
++		if (uri.getScheme() == null) {
++			// Android accepts bare hosts like "roblox.com" (Roblox passes exactly
++			// that to setCookie/getCookie). It must NOT be treated as plain HTTP:
++			// getCookie() vetoes Secure cookies for non-https requests, so
++			// fabricating http:// silently hid Roblox's Secure .ROBLOSECURITY from
++			// every bare-host read-back — the app then saw an empty cookie list,
++			// failed its session check with 401, logged itself out (which
++			// invalidates the cookie server-side) and exited. AWebView serves Secure
++			// cookies for a scheme-less host, so default to https.
++			uri = new URI("https://" + url);
++		}
++		return uri;
++	}
+ 
+-	public void removeSessionCookies(ValueCallback callback) {}
++	private static <T> void callBack(ValueCallback<T> callback, T value) {
++		if (callback == null)
++			return;
++		new Handler(Looper.getMainLooper()).post(new Runnable() {
++			@Override
++			public void run() {
++				callback.onReceiveValue(value);
++			}
++		});
++	}
+ 
+-	public void removeExpiredCookie() {}
++	public synchronized void setCookie(String url, String value) {
++		if (!accept_cookie || url == null || value == null)
++			return;
++		try {
++			long now = System.currentTimeMillis();
++			URI uri = toUri(url);
++			jar.put(uri, Collections.singletonMap("Set-Cookie", Collections.singletonList(value)));
++			Set<String> just_set = new LinkedHashSet<>();
++			for (HttpCookie cookie : HttpCookie.parse(value))
++				just_set.add(cookie.getName() + '\0' + cookie.getValue());
++			// Searched through the whole store instead of get(uri): uri can be a plain
++			// http URL and the store hides Secure cookies behind one, which would leave
++			// the token we just accepted with no creation time and no origin to be
++			// written out under.
++			for (HttpCookie stored : jar.getCookieStore().getCookies())
++				if (just_set.contains(stored.getName() + '\0' + stored.getValue())) {
++					created_at.put(stored, now);
++					home.put(stored, uri);
++				}
++			replace_duplicates(just_set);
++			save();
++		} catch (IOException | URISyntaxException | IllegalArgumentException e) {
++			Slog.w(TAG, "setCookie: ignoring cookie for " + url + ": " + e);
++		}
++	}
+ 
+-	public void removeAllCookie() {}
++	public void setCookie(String url, String value, ValueCallback<Boolean> callback) {
++		setCookie(url, value);
++		callBack(callback, accept_cookie);
++	}
+ 
+-	public void removeSessionCookie() {}
++	public synchronized String getCookie(String url) {
++		URI uri;
++		try {
++			uri = toUri(url);
++		} catch (URISyntaxException e) {
++			return null;
++		}
++		String path = uri.getPath();
++		if (path == null || path.isEmpty())
++			path = "/";
++		boolean secure = "https".equalsIgnoreCase(uri.getScheme());
++		List<String> pairs = new ArrayList<>();
++		for (HttpCookie cookie : jar.getCookieStore().get(uri)) {
++			if (cookie.hasExpired() || (cookie.getSecure() && !secure))
++				continue;
++			String cookie_path = cookie.getPath();
++			if (cookie_path != null && !path.startsWith(cookie_path))
++				continue;
++			pairs.add(cookie.getName() + "=" + cookie.getValue());
++		}
++		return pairs.isEmpty() ? null : String.join("; ", pairs);
++	}
+ 
+-	public void flush() {}
++	public synchronized boolean hasCookies() {
++		return !jar.getCookieStore().getCookies().isEmpty();
++	}
+ 
+-	public String getCookie(String url) {
+-		return "";
++	public synchronized void removeAllCookies(ValueCallback<Boolean> callback) {
++		boolean had_cookies = hasCookies();
++		jar.getCookieStore().removeAll();
++		save();
++		callBack(callback, had_cookies);
+ 	}
+ 
+-	public void setCookie(String url, String value) {}
++	public synchronized void removeSessionCookies(ValueCallback<Boolean> callback) {
++		boolean removed = false;
++		// Same reason as save(): iterating getURIs() would never even see a Secure
++		// session cookie, so a logout left the token in the jar. getCookies() is a view
++		// over the store's own lists, so it is copied before anything is removed.
++		for (HttpCookie cookie : new ArrayList<>(jar.getCookieStore().getCookies())) {
++			if (cookie.getMaxAge() != -1)
++				continue;
++			URI uri = origin(cookie);
++			if (uri != null && jar.getCookieStore().remove(uri, cookie))
++				removed = true;
++		}
++		save();
++		callBack(callback, removed);
++	}
++
++	public void removeExpiredCookie() {
++		hasCookies(); // the store drops expired cookies whenever it is read
++	}
++
++	public void removeAllCookie() {
++		removeAllCookies(null);
++	}
++
++	public void removeSessionCookie() {
++		removeSessionCookies(null);
++	}
++
++	public void flush() {}
+ 
+-	public void setAcceptCookie(boolean accept) {}
++	public synchronized void setAcceptCookie(boolean accept) {
++		accept_cookie = accept;
++	}
++
++	public synchronized boolean acceptCookie() {
++		return accept_cookie;
++	}
+ 
+ 	public boolean acceptThirdPartyCookies(WebView webview) {
+ 		return false;
+diff --git a/src/api-impl/android/webkit/ValueCallback.java b/src/api-impl/android/webkit/ValueCallback.java
+index a5c74425..f9cb84f4 100644
+--- a/src/api-impl/android/webkit/ValueCallback.java
++++ b/src/api-impl/android/webkit/ValueCallback.java
+@@ -1,3 +1,5 @@
+ package android.webkit;
+ 
+-public interface ValueCallback {}
++public interface ValueCallback<T> {
++	void onReceiveValue(T value);
++}

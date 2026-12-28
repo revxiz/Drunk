@@ -1,0 +1,255 @@
+diff --git a/src/api-impl-jni/android_os_MessageQueue.c b/src/api-impl-jni/android_os_MessageQueue.c
+index ff62da6f..5a068233 100644
+--- a/src/api-impl-jni/android_os_MessageQueue.c
++++ b/src/api-impl-jni/android_os_MessageQueue.c
+@@ -2,6 +2,7 @@
+ #include "util.h"
+ 
+ #include <stdbool.h>
++#include <stdio.h>
+ #include <stdint.h>
+ #include <stdlib.h>
+ 
+@@ -28,8 +29,13 @@ static gboolean dispatch_func(GSource *source, GSourceFunc callback, gpointer us
+ 	(*jvm)->GetEnv(jvm, (void **)&env, JNI_VERSION_1_6);
+ 	g_source_set_ready_time(source, -1); // clear previous timeout
+ 	(*env)->CallStaticVoidMethod(env, handle_cache.looper.class, handle_cache.looper.loop);
+-	if ((*env)->ExceptionCheck(env))
+-		(*env)->ExceptionDescribe(env);
++	/* An exception thrown by a message handler ends up here with no Java frame left to catch it.
++	 * ART's ExceptionDescribe leaves it pending, and the next JNI call on this thread (from GTK,
++	 * input or the app's own native code) would then abort the VM, so report it and carry on. */
++	if ((*env)->ExceptionCheck(env)) {
++		fprintf(stderr, "ATL: uncaught exception in a main thread message handler:\n");
++		atl_report_exception(env);
++	}
+ 
+ 	return G_SOURCE_CONTINUE;
+ }
+@@ -44,7 +50,7 @@ void prepare_main_looper(JNIEnv *env)
+ 
+ 	(*env)->CallStaticVoidMethod(env, handle_cache.looper.class, handle_cache.looper.prepareMainLooper);
+ 	if ((*env)->ExceptionCheck(env))
+-		(*env)->ExceptionDescribe(env);
++		atl_report_exception(env);
+ 	source = g_source_new(&source_funcs, sizeof(GSource));
+ 	JavaVM *jvm;
+ 	(*env)->GetJavaVM(env, &jvm);
+diff --git a/src/api-impl-jni/app/android_app_AlertDialog.c b/src/api-impl-jni/app/android_app_AlertDialog.c
+index 90fea60d..f90902e9 100644
+--- a/src/api-impl-jni/app/android_app_AlertDialog.c
++++ b/src/api-impl-jni/app/android_app_AlertDialog.c
+@@ -36,7 +36,7 @@ static void activate_cb(GtkListView *list, guint position, gpointer user_data)
+ 	jmethodID on_click_method = _METHOD(_CLASS(on_click), "onClick", "(Landroid/content/DialogInterface;I)V");
+ 	(*env)->CallVoidMethod(env, on_click, on_click_method, this, position);
+ 	if ((*env)->ExceptionCheck(env))
+-		(*env)->ExceptionDescribe(env);
++		atl_report_exception(env);
+ }
+ 
+ JNIEXPORT void JNICALL Java_android_app_AlertDialog_nativeConstruct(JNIEnv *env, jobject this, jlong ptr, jlong button_positive_ptr, jlong button_negative_ptr, jlong button_neutral_ptr)
+diff --git a/src/api-impl-jni/app/android_app_Dialog.c b/src/api-impl-jni/app/android_app_Dialog.c
+index ae384abe..ae894a30 100644
+--- a/src/api-impl-jni/app/android_app_Dialog.c
++++ b/src/api-impl-jni/app/android_app_Dialog.c
+@@ -32,7 +32,7 @@ static gboolean on_touch_outside(GtkEventControllerLegacy *controller, GdkEvent
+ 		jmethodID dismiss = _METHOD(_CLASS(outside->jobj), "dismiss", "()V");
+ 		(*env)->CallVoidMethod(env, outside->jobj, dismiss);
+ 		if ((*env)->ExceptionCheck(env))
+-			(*env)->ExceptionDescribe(env);
++			atl_report_exception(env);
+ 		return TRUE;
+ 	} else {
+ 		return FALSE;
+diff --git a/src/api-impl-jni/graphics/android_graphics_drawable_Drawable.c b/src/api-impl-jni/graphics/android_graphics_drawable_Drawable.c
+index ea6bf740..e428944b 100644
+--- a/src/api-impl-jni/graphics/android_graphics_drawable_Drawable.c
++++ b/src/api-impl-jni/graphics/android_graphics_drawable_Drawable.c
+@@ -28,7 +28,7 @@ static void java_paintable_snapshot(GdkPaintable *gdk_paintable, GdkSnapshot *sn
+ 	(*env)->CallVoidMethod(env, paintable->drawable, handle_cache.drawable.setBounds, 0, 0, (int)width, (int)height);
+ 	(*env)->CallVoidMethod(env, paintable->drawable, handle_cache.drawable.draw, canvas);
+ 	if ((*env)->ExceptionCheck(env))
+-		(*env)->ExceptionDescribe(env);
++		atl_report_exception(env);
+ 	(*env)->DeleteLocalRef(env, canvas);
+ 	(*env)->DeleteLocalRef(env, canvas_class);
+ }
+diff --git a/src/api-impl-jni/util.h b/src/api-impl-jni/util.h
+index 2a2b64c9..5f1d6e4c 100644
+--- a/src/api-impl-jni/util.h
++++ b/src/api-impl-jni/util.h
+@@ -12,6 +12,30 @@ extern JavaVM *jvm;
+ 
+ JNIEnv *get_jni_env(void);
+ 
++/* What ATL means by ExceptionDescribe: print the exception and clear it, as the JNI spec describes.
++ * ART's ExceptionDescribe leaves the exception pending, and the next JNI call on the thread aborts. */
++static inline void atl_report_exception(JNIEnv *env)
++{
++	(*env)->ExceptionDescribe(env);
++	(*env)->ExceptionClear(env);
++}
++
++/* GTK runs ATL's handlers outside any Java native method, on a thread that stays attached for the
++ * whole run, so the local references they create (a GetObjectClass in every _SET_INT_FIELD, the
++ * arrays of a MotionEvent) are never freed. Handlers that run for every input event take a frame
++ * of their own; otherwise a long game session fills the 8M-entry table and ART aborts. */
++static inline JNIEnv *atl_push_local_frame(void)
++{
++	JNIEnv *env = get_jni_env();
++	(*env)->PushLocalFrame(env, 16);
++	return env;
++}
++
++static inline void atl_pop_local_frame(JNIEnv *env)
++{
++	(*env)->PopLocalFrame(env, NULL);
++}
++
+ const char *attribute_set_get_string(JNIEnv *env, jobject attrs, char *attribute, char *schema);
+ int attribute_set_get_int(JNIEnv *env, jobject attrs, char *attribute, char *schema, int default_value);
+ void extract_from_apk(const char *path, const char *target);
+diff --git a/src/api-impl-jni/views/AndroidLayout.c b/src/api-impl-jni/views/AndroidLayout.c
+index 86e7ae66..ad581f08 100644
+--- a/src/api-impl-jni/views/AndroidLayout.c
++++ b/src/api-impl-jni/views/AndroidLayout.c
+@@ -81,7 +81,7 @@ static void android_layout_allocate(GtkLayoutManager *layout_manager, GtkWidget
+ 
+ 	(*env)->CallVoidMethod(env, layout->view, handle_cache.view.layoutInternal, width, height);
+ 	if ((*env)->ExceptionCheck(env))
+-		(*env)->ExceptionDescribe(env);
++		atl_report_exception(env);
+ }
+ 
+ static GtkSizeRequestMode android_layout_get_request_mode(GtkLayoutManager *layout_manager, GtkWidget *widget)
+diff --git a/src/api-impl-jni/views/android_view_inputmethod_InputMethodManager.c b/src/api-impl-jni/views/android_view_inputmethod_InputMethodManager.c
+index 7478b744..00be833a 100644
+--- a/src/api-impl-jni/views/android_view_inputmethod_InputMethodManager.c
++++ b/src/api-impl-jni/views/android_view_inputmethod_InputMethodManager.c
+@@ -19,7 +19,7 @@ static void commit_cb(GtkIMContext *context, gchar *str, gpointer user_data)
+ 	JNIEnv *env = get_jni_env();
+ 	(*env)->CallBooleanMethod(env, connection, commitText, _JSTRING(str), 1);
+ 	if ((*env)->ExceptionCheck(env))
+-		(*env)->ExceptionDescribe(env);
++		atl_report_exception(env);
+ }
+ 
+ static void retrieve_surrounding_cb(GtkIMContext *context, gpointer user_data)
+@@ -27,10 +27,10 @@ static void retrieve_surrounding_cb(GtkIMContext *context, gpointer user_data)
+ 	JNIEnv *env = get_jni_env();
+ 	jobject before = (*env)->CallObjectMethod(env, connection, getTextBeforeCursor, 100, 0);
+ 	if ((*env)->ExceptionCheck(env))
+-		(*env)->ExceptionDescribe(env);
++		atl_report_exception(env);
+ 	jobject after = (*env)->CallObjectMethod(env, connection, getTextAfterCursor, 100, 0);
+ 	if ((*env)->ExceptionCheck(env))
+-		(*env)->ExceptionDescribe(env);
++		atl_report_exception(env);
+ 	jstring before_str = before ? (*env)->CallObjectMethod(env, before, toString) : NULL;
+ 	jstring after_str = after ? (*env)->CallObjectMethod(env, after, toString) : NULL;
+ 	const char *before_cstr = before_str ? (*env)->GetStringUTFChars(env, before_str, NULL) : "";
+@@ -50,7 +50,7 @@ static void delete_surrounding_cb(GtkIMContext *context, gint offset, gint n_cha
+ 	JNIEnv *env = get_jni_env();
+ 	(*env)->CallBooleanMethod(env, connection, deleteSurroundingText, -offset, offset + n_chars);
+ 	if ((*env)->ExceptionCheck(env))
+-		(*env)->ExceptionDescribe(env);
++		atl_report_exception(env);
+ }
+ 
+ JNIEXPORT jlong JNICALL Java_android_view_inputmethod_InputMethodManager_nativeInit(JNIEnv *env, jclass class)
+diff --git a/src/api-impl-jni/widgets/android_widget_Button.c b/src/api-impl-jni/widgets/android_widget_Button.c
+index 4edf242a..6ce35bbb 100644
+--- a/src/api-impl-jni/widgets/android_widget_Button.c
++++ b/src/api-impl-jni/widgets/android_widget_Button.c
+@@ -47,7 +47,7 @@ static void clicked_cb(GtkWidget *button, gpointer user_data)
+ 	(*env)->CallBooleanMethod(env, wrapper->jobj, handle_cache.view.performClick);
+ 
+ 	if ((*env)->ExceptionCheck(env))
+-		(*env)->ExceptionDescribe(env);
++		atl_report_exception(env);
+ }
+ 
+ JNIEXPORT void JNICALL Java_android_widget_Button_nativeSetOnClickListener(JNIEnv *env, jobject this, jlong widget_ptr)
+diff --git a/src/api-impl-jni/widgets/android_widget_DatePicker.c b/src/api-impl-jni/widgets/android_widget_DatePicker.c
+index 2544aff7..b5f85139 100644
+--- a/src/api-impl-jni/widgets/android_widget_DatePicker.c
++++ b/src/api-impl-jni/widgets/android_widget_DatePicker.c
+@@ -26,7 +26,7 @@ static void day_selected_cb(GtkWidget *calendar, gpointer user_data)
+ 	(*env)->CallVoidMethod(env, wrapper->jobj, handle_cache.date_picker.onDateChange);
+ 
+ 	if ((*env)->ExceptionCheck(env))
+-		(*env)->ExceptionDescribe(env);
++		atl_report_exception(env);
+ }
+ 
+ JNIEXPORT void JNICALL Java_android_widget_DatePicker_nativeSetOnDateChangedListener(JNIEnv *env, jobject this, jlong widget_ptr)
+diff --git a/src/api-impl-jni/widgets/android_widget_ImageButton.c b/src/api-impl-jni/widgets/android_widget_ImageButton.c
+index a9b108bb..80d83e02 100644
+--- a/src/api-impl-jni/widgets/android_widget_ImageButton.c
++++ b/src/api-impl-jni/widgets/android_widget_ImageButton.c
+@@ -28,7 +28,7 @@ static void clicked_cb(GtkWidget *button, gpointer user_data)
+ 	(*env)->CallBooleanMethod(env, wrapper->jobj, handle_cache.view.performClick);
+ 
+ 	if ((*env)->ExceptionCheck(env))
+-		(*env)->ExceptionDescribe(env);
++		atl_report_exception(env);
+ }
+ 
+ JNIEXPORT void JNICALL Java_android_widget_ImageButton_nativeSetOnClickListener(JNIEnv *env, jobject this, jlong widget_ptr)
+diff --git a/src/api-impl-jni/widgets/android_widget_PopupMenu.c b/src/api-impl-jni/widgets/android_widget_PopupMenu.c
+index 26f0e3b8..fcc07d61 100644
+--- a/src/api-impl-jni/widgets/android_widget_PopupMenu.c
++++ b/src/api-impl-jni/widgets/android_widget_PopupMenu.c
+@@ -44,7 +44,7 @@ static void popupmenu_activated(GSimpleAction *action, GVariant *parameter, gpoi
+ 	jmethodID onMenuItemClick = _METHOD(_CLASS(this), "menuItemClickCallback", "(I)V");
+ 	(*env)->CallVoidMethod(env, this, onMenuItemClick, id);
+ 	if ((*env)->ExceptionCheck(env))
+-		(*env)->ExceptionDescribe(env);
++		atl_report_exception(env);
+ }
+ 
+ static const GActionEntry action_entry = {"clicked", popupmenu_activated, "i", NULL, NULL};
+diff --git a/src/api-impl-jni/widgets/android_widget_TimePicker.c b/src/api-impl-jni/widgets/android_widget_TimePicker.c
+index a9684827..dc080aae 100644
+--- a/src/api-impl-jni/widgets/android_widget_TimePicker.c
++++ b/src/api-impl-jni/widgets/android_widget_TimePicker.c
+@@ -89,7 +89,7 @@ static void clicked_cb(GtkWidget *button, gpointer user_data)
+ 	(*env)->CallVoidMethod(env, wrapper->jobj, handle_cache.time_picker.onTimeChange);
+ 
+ 	if ((*env)->ExceptionCheck(env))
+-		(*env)->ExceptionDescribe(env);
++		atl_report_exception(env);
+ }
+ 
+ JNIEXPORT void JNICALL Java_android_widget_TimePicker_nativeSetOnTimeChangedListener(JNIEnv *env, jobject this, jlong widget_ptr)
+diff --git a/src/main-executable/actions.c b/src/main-executable/actions.c
+index 0d2be48f..92fe5ee5 100644
+--- a/src/main-executable/actions.c
++++ b/src/main-executable/actions.c
+@@ -12,7 +12,7 @@ static void action_start_activity(GSimpleAction *action, GVariant *parameter, gp
+ 	jobject context = _GET_STATIC_OBJ_FIELD(handle_cache.context.class, "this_application", "Landroid/app/Application;");
+ 	(*env)->CallVoidMethod(env, context, handle_cache.context.startActivity, intent);
+ 	if ((*env)->ExceptionCheck(env)) {
+-		(*env)->ExceptionDescribe(env);
++		atl_report_exception(env);
+ 	}
+ }
+ 
+@@ -24,7 +24,7 @@ static void action_start_service(GSimpleAction *action, GVariant *parameter, gpo
+ 	jobject context = _GET_STATIC_OBJ_FIELD(handle_cache.context.class, "this_application", "Landroid/app/Application;");
+ 	(*env)->CallObjectMethod(env, context, handle_cache.context.startService, intent);
+ 	if ((*env)->ExceptionCheck(env)) {
+-		(*env)->ExceptionDescribe(env);
++		atl_report_exception(env);
+ 	}
+ }
+ 
+@@ -36,7 +36,7 @@ static void action_send_broadcast(GSimpleAction *action, GVariant *parameter, gp
+ 	jobject context = _GET_STATIC_OBJ_FIELD(handle_cache.context.class, "this_application", "Landroid/app/Application;");
+ 	(*env)->CallVoidMethod(env, context, handle_cache.context.sendBroadcast, intent);
+ 	if ((*env)->ExceptionCheck(env)) {
+-		(*env)->ExceptionDescribe(env);
++		atl_report_exception(env);
+ 	}
+ }
+ 

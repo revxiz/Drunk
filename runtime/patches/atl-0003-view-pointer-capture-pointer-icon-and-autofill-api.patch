@@ -1,0 +1,632 @@
+diff --git a/src/api-impl/android/view/PointerIcon.java b/src/api-impl/android/view/PointerIcon.java
+index 32b9c746..153ae1ca 100644
+--- a/src/api-impl/android/view/PointerIcon.java
++++ b/src/api-impl/android/view/PointerIcon.java
+@@ -3,8 +3,71 @@ package android.view;
+ import android.content.Context;
+ 
+ public class PointerIcon {
++	public static final int TYPE_CUSTOM = -1;
++	public static final int TYPE_NULL = 0;
++	public static final int TYPE_NOT_SPECIFIED = 1;
++	public static final int TYPE_ARROW = 1000;
++	public static final int TYPE_CONTEXT_MENU = 1001;
++	public static final int TYPE_HAND = 1002;
++	public static final int TYPE_HELP = 1003;
++	public static final int TYPE_WAIT = 1004;
++	public static final int TYPE_CELL = 1006;
++	public static final int TYPE_CROSSHAIR = 1007;
++	public static final int TYPE_TEXT = 1008;
++	public static final int TYPE_VERTICAL_TEXT = 1009;
++	public static final int TYPE_ALIAS = 1010;
++	public static final int TYPE_COPY = 1011;
++	public static final int TYPE_NO_DROP = 1012;
++	public static final int TYPE_ALL_SCROLL = 1013;
++	public static final int TYPE_HORIZONTAL_DOUBLE_ARROW = 1014;
++	public static final int TYPE_VERTICAL_DOUBLE_ARROW = 1015;
++	public static final int TYPE_TOP_RIGHT_DIAGONAL_DOUBLE_ARROW = 1016;
++	public static final int TYPE_TOP_LEFT_DIAGONAL_DOUBLE_ARROW = 1017;
++	public static final int TYPE_ZOOM_IN = 1018;
++	public static final int TYPE_ZOOM_OUT = 1019;
++	public static final int TYPE_GRAB = 1020;
++	public static final int TYPE_GRABBING = 1021;
+ 
+-	public static PointerIcon getSystemIcon(Context context, int resId) {
+-		return new PointerIcon();
++	private final int type;
++
++	private PointerIcon(int type) {
++		this.type = type;
++	}
++
++	public static PointerIcon getSystemIcon(Context context, int type) {
++		return new PointerIcon(type);
++	}
++
++	public int getType() {
++		return type;
++	}
++
++	/* CSS cursor name for GTK; null means inherit the parent's cursor */
++	String getCursorName() {
++		switch (type) {
++			case TYPE_NULL: return "none";
++			case TYPE_ARROW: return "default";
++			case TYPE_CONTEXT_MENU: return "context-menu";
++			case TYPE_HAND: return "pointer";
++			case TYPE_HELP: return "help";
++			case TYPE_WAIT: return "wait";
++			case TYPE_CELL: return "cell";
++			case TYPE_CROSSHAIR: return "crosshair";
++			case TYPE_TEXT: return "text";
++			case TYPE_VERTICAL_TEXT: return "vertical-text";
++			case TYPE_ALIAS: return "alias";
++			case TYPE_COPY: return "copy";
++			case TYPE_NO_DROP: return "no-drop";
++			case TYPE_ALL_SCROLL: return "all-scroll";
++			case TYPE_HORIZONTAL_DOUBLE_ARROW: return "ew-resize";
++			case TYPE_VERTICAL_DOUBLE_ARROW: return "ns-resize";
++			case TYPE_TOP_RIGHT_DIAGONAL_DOUBLE_ARROW: return "nesw-resize";
++			case TYPE_TOP_LEFT_DIAGONAL_DOUBLE_ARROW: return "nwse-resize";
++			case TYPE_ZOOM_IN: return "zoom-in";
++			case TYPE_ZOOM_OUT: return "zoom-out";
++			case TYPE_GRAB: return "grab";
++			case TYPE_GRABBING: return "grabbing";
++			default: return null;
++		}
+ 	}
+ }
+diff --git a/src/api-impl/android/view/View.java b/src/api-impl/android/view/View.java
+index ab260613..c15597a8 100644
+--- a/src/api-impl/android/view/View.java
++++ b/src/api-impl/android/view/View.java
+@@ -26,6 +26,7 @@ import android.os.Bundle;
+ import android.os.Handler;
+ import android.os.IBinder;
+ import android.os.Looper;
++import android.os.Parcel;
+ import android.os.Parcelable;
+ import android.os.SystemClock;
+ import android.os.Vibrator;
+@@ -35,6 +36,9 @@ import android.util.LayoutDirection;
+ import android.util.Property;
+ import android.util.Slog;
+ import android.util.SparseArray;
++import android.view.accessibility.AccessibilityNodeProvider;
++import android.view.accessibility.AccessibilityNodeInfo;
++import android.view.accessibility.AccessibilityEvent;
+ import android.util.TypedValue;
+ import android.view.WindowInsets;
+ import android.view.animation.Animation;
+@@ -697,7 +701,7 @@ public class View implements Drawable.Callback {
+ 	}
+ 
+ 	public interface OnGenericMotionListener {
+-		// TODO
++		boolean onGenericMotion(View view, MotionEvent event);
+ 	}
+ 
+ 	public interface OnSystemUiVisibilityChangeListener {
+@@ -747,6 +751,55 @@ public class View implements Drawable.Callback {
+ 	}
+ 
+ 	public interface OnDragListener {}
++
++	public interface OnCapturedPointerListener {
++		boolean onCapturedPointer(View view, MotionEvent event);
++	}
++
++	private OnCapturedPointerListener captured_pointer_listener;
++	private boolean has_pointer_capture;
++
++	public void setOnCapturedPointerListener(OnCapturedPointerListener listener) {
++		captured_pointer_listener = listener;
++		if (widget != 0)
++			native_setCapturedPointerListener(widget, listener != null);
++	}
++
++	/* granted asynchronously, like on Android: onPointerCaptureChange(true) follows */
++	public void requestPointerCapture() {
++		native_requestPointerCapture();
++	}
++
++	public void releasePointerCapture() {
++		native_releasePointerCapture();
++	}
++
++	public boolean hasPointerCapture() {
++		return has_pointer_capture;
++	}
++
++	public void onPointerCaptureChange(boolean hasCapture) {}
++
++	public boolean onCapturedPointerEvent(MotionEvent event) {
++		return false;
++	}
++
++	/* called from native code */
++	private void pointerCaptureChanged(boolean hasCapture) {
++		has_pointer_capture = hasCapture;
++		onPointerCaptureChange(hasCapture);
++	}
++
++	/* called from native code */
++	private boolean dispatchCapturedPointerEvent(MotionEvent event) {
++		if (captured_pointer_listener != null && captured_pointer_listener.onCapturedPointer(this, event))
++			return true;
++		return onCapturedPointerEvent(event);
++	}
++
++	private native void native_setCapturedPointerListener(long widget, boolean hasListener);
++	private native void native_requestPointerCapture();
++	private native void native_releasePointerCapture();
+ 	// --- end of interfaces
+ 
+ 	// --- subclasses
+@@ -948,6 +1001,8 @@ public class View implements Drawable.Callback {
+ 	ViewTreeObserver floating_observer = null;
+ 
+ 	public long widget; // pointer
++	private PointerIcon pointer_icon;
++	private String applied_cursor_name;
+ 
+ 	private int oldWidthMeasureSpec = -1;
+ 	private int oldHeightMeasureSpec = -1;
+@@ -1446,7 +1501,7 @@ public class View implements Drawable.Callback {
+ 	}
+ 
+ 	protected int computeVerticalScrollOffset() {
+-		return -1;
++		return getScrollY();
+ 	}
+ 
+ 	protected void onScrollChanged(int l, int t, int oldl, int oldt) {}
+@@ -1511,7 +1566,15 @@ public class View implements Drawable.Callback {
+ 		});
+ 	}
+ 
+-	public void setOnGenericMotionListener(View.OnGenericMotionListener l) {}
++	private View.OnGenericMotionListener on_generic_motion_listener;
++
++	public void setOnGenericMotionListener(View.OnGenericMotionListener l) {
++		on_generic_motion_listener = l;
++		if (l != null)
++			native_handleScroll(widget);
++	}
++
++	private native void native_handleScroll(long widget);
+ 
+ 	public IBinder getWindowToken() {
+ 		return new Binder();
+@@ -1538,6 +1601,30 @@ public class View implements Drawable.Callback {
+ 
+ 	public static class AccessibilityDelegate {
+ 		public void sendAccessibilityEvent(View view, int eventType) {}
++
++		public void sendAccessibilityEventUnchecked(View host, AccessibilityEvent event) {}
++
++		public boolean dispatchPopulateAccessibilityEvent(View host, AccessibilityEvent event) {
++			return false;
++		}
++
++		public void onPopulateAccessibilityEvent(View host, AccessibilityEvent event) {}
++
++		public void onInitializeAccessibilityEvent(View host, AccessibilityEvent event) {}
++
++		public void onInitializeAccessibilityNodeInfo(View host, AccessibilityNodeInfo info) {}
++
++		public boolean onRequestSendAccessibilityEvent(ViewGroup host, View child, AccessibilityEvent event) {
++			return true;
++		}
++
++		public boolean performAccessibilityAction(View host, int action, Bundle args) {
++			return false;
++		}
++
++		public AccessibilityNodeProvider getAccessibilityNodeProvider(View host) {
++			return null;
++		}
+ 	}
+ 
+ 	public Drawable getBackground() {
+@@ -1918,6 +2005,13 @@ public class View implements Drawable.Callback {
+ 	public boolean onGenericMotionEvent(MotionEvent event) { return false; }
+ 
+ 	public boolean dispatchGenericMotionEvent(MotionEvent event) {
++		int action = event.getActionMasked();
++		if (event.isFromSource(InputDevice.SOURCE_CLASS_POINTER) &&
++		    (action == MotionEvent.ACTION_HOVER_ENTER || action == MotionEvent.ACTION_HOVER_MOVE || action == MotionEvent.ACTION_HOVER_EXIT) &&
++		    dispatchHoverEvent(event))
++			return true;
++		if (on_generic_motion_listener != null && on_generic_motion_listener.onGenericMotion(this, event))
++			return true;
+ 		return onGenericMotionEvent(event);
+ 	}
+ 
+@@ -1929,6 +2023,8 @@ public class View implements Drawable.Callback {
+ 	}
+ 
+ 	protected static final int[] EMPTY_STATE_SET = new int[0];
++	protected static final int[] FOCUSED_STATE_SET = new int[] {android.R.attr.state_focused};
++	protected static final int[] PRESSED_STATE_SET = new int[] {android.R.attr.state_pressed};
+ 
+ 	protected static final int[] ENABLED_STATE_SET = new int[] {R.attr.state_enabled};
+ 
+@@ -1962,6 +2058,31 @@ public class View implements Drawable.Callback {
+ 	}
+ 
+ 	public static class BaseSavedState extends AbsSavedState {
++		public BaseSavedState(Parcel source) {
++			super(source);
++		}
++
++		public BaseSavedState(Parcel source, ClassLoader loader) {
++			super(source, loader);
++		}
++
++		public BaseSavedState(Parcelable superState) {
++			super(superState);
++		}
++
++		public static final Parcelable.Creator<BaseSavedState> CREATOR = new Parcelable.ClassLoaderCreator<BaseSavedState>() {
++			public BaseSavedState createFromParcel(Parcel in) {
++				return new BaseSavedState(in);
++			}
++
++			public BaseSavedState createFromParcel(Parcel in, ClassLoader loader) {
++				return new BaseSavedState(in, loader);
++			}
++
++			public BaseSavedState[] newArray(int size) {
++				return new BaseSavedState[size];
++			}
++		};
+ 	}
+ 
+ 	public void clearFocus() {}
+@@ -1971,7 +2092,6 @@ public class View implements Drawable.Callback {
+ 		return factory.inflate(resource, root);
+ 	}
+ 
+-	public void saveHierarchyState(SparseArray<Parcelable> array) {}
+ 
+ 	public void setDuplicateParentStateEnabled(boolean enabled) {}
+ 
+@@ -2370,6 +2490,32 @@ public class View implements Drawable.Callback {
+ 
+ 	public void setImportantForAutofill(int flag) {}
+ 
++	private String[] autofill_hints;
++
++	public void setAutofillHints(String... autofillHints) {
++		autofill_hints = (autofillHints == null || autofillHints.length == 0) ? null : autofillHints;
++	}
++
++	public String[] getAutofillHints() {
++		return autofill_hints;
++	}
++
++	public boolean isImportantForAutofill() {
++		return false;
++	}
++
++	public int getAutofillType() {
++		return 0 /*AUTOFILL_TYPE_NONE*/;
++	}
++
++	public android.view.autofill.AutofillValue getAutofillValue() {
++		return null;
++	}
++
++	public void autofill(android.view.autofill.AutofillValue value) {}
++
++	public void autofill(SparseArray<android.view.autofill.AutofillValue> values) {}
++
+ 	public void setDefaultFocusHighlightEnabled(boolean enabled) {}
+ 
+ 	public void setHorizontalFadingEdgeEnabled(boolean horizontalFadingEdgeEnabled) {}
+@@ -2384,7 +2530,6 @@ public class View implements Drawable.Callback {
+ 		return false;
+ 	}
+ 
+-	public void setClipBounds(Rect clipBounds) {}
+ 
+ 	public boolean getClipToOutline() { return false; }
+ 
+@@ -2423,9 +2568,57 @@ public class View implements Drawable.Callback {
+ 
+ 	public WindowInsets getRootWindowInsets() { return new WindowInsets(); }
+ 
+-	public PointerIcon getPointerIcon() { return null; }
++	/* one window, so one dispatcher state (AOSP keeps it per window in AttachInfo) */
++	private static final KeyEvent.DispatcherState key_dispatcher_state = new KeyEvent.DispatcherState();
++
++	public KeyEvent.DispatcherState getKeyDispatcherState() {
++		return key_dispatcher_state;
++	}
++
++	public PointerIcon getPointerIcon() {
++		return pointer_icon;
++	}
++
++	public void setPointerIcon(PointerIcon pointerIcon) {
++		pointer_icon = pointerIcon;
++		if (widget != 0) {
++			String cursor_name = pointerIcon == null ? null : pointerIcon.getCursorName();
++			applied_cursor_name = cursor_name;
++			applyCursor(cursor_name);
++		}
++	}
+ 
+-	public void setPointerIcon(PointerIcon pointerIcon) {}
++	public PointerIcon onResolvePointerIcon(MotionEvent event, int pointerIndex) {
++		return pointer_icon;
++	}
++
++	/* package-private hook for unit testing without JNI */
++	void applyCursor(String cursor_name) {
++		native_setCursor(widget, cursor_name);
++	}
++
++	/* called from native code on hover enter/move/exit, like ViewRootImpl does on Android */
++	private void updatePointerIcon(MotionEvent event) {
++		if (event != null && event.getActionMasked() == MotionEvent.ACTION_HOVER_EXIT) {
++			applied_cursor_name = null;
++			return;
++		}
++		PointerIcon icon = onResolvePointerIcon(event, 0);
++		String cursor_name = icon == null ? null : icon.getCursorName();
++		boolean force = (event == null || event.getActionMasked() == MotionEvent.ACTION_HOVER_ENTER);
++		if (!force && java.util.Objects.equals(cursor_name, applied_cursor_name))
++			return;
++		applied_cursor_name = cursor_name;
++		applyCursor(cursor_name);
++	}
++
++	/* called from native code when a view with a custom pointer icon is mapped */
++	private void refreshPointerIcon() {
++		MotionEvent event = new MotionEvent(InputDevice.SOURCE_MOUSE, MotionEvent.ACTION_HOVER_ENTER, 0L, 0.0f, 0.0f, 0.0f, 0.0f);
++		updatePointerIcon(event);
++	}
++
++	private native void native_setCursor(long widget, String cursor_name);
+ 
+ 	public IBinder getApplicationWindowToken() { return null; }
+ 
+@@ -2465,7 +2658,6 @@ public class View implements Drawable.Callback {
+ 		return result;
+ 	}
+ 
+-	public void restoreHierarchyState(SparseArray<Parcelable> container) {}
+ 
+ 	public boolean isHovered() { return false; }
+ 
+@@ -2595,10 +2787,8 @@ public class View implements Drawable.Callback {
+ 		}
+ 	}
+ 	public void setForceDarkAllowed(boolean forceDark) {}
+-	public void setWindowInsetsAnimationCallback(WindowInsetsAnimation.Callback callback) {}
+ 	public void setViewTranslationCallback(ViewTranslationCallback callback) {}
+ 	public void clearViewTranslationCallback() {}
+-	public void transformMatrixToGlobal(Matrix matrix) {}
+ 	public boolean isShowingLayoutBounds() {
+ 		return true;
+ 	}
+@@ -2643,4 +2833,174 @@ public class View implements Drawable.Callback {
+ 	public int getTextDirection() { return 0; /* TEXT_DIRECTION_INHERIT */ }
+ 
+ 	public TouchDelegate getTouchDelegate() { return null; }
++
++	public boolean onFilterTouchEventForSecurity(MotionEvent event) {
++		return true;
++	}
++
++	protected Parcelable onSaveInstanceState() {
++		return AbsSavedState.EMPTY_STATE;
++	}
++
++	protected void onRestoreInstanceState(Parcelable state) {}
++
++	protected void dispatchSaveInstanceState(SparseArray<Parcelable> container) {}
++
++	protected void dispatchRestoreInstanceState(SparseArray<Parcelable> container) {}
++
++	public void saveHierarchyState(SparseArray<Parcelable> container) {
++		dispatchSaveInstanceState(container);
++	}
++
++	public void restoreHierarchyState(SparseArray<Parcelable> container) {
++		dispatchRestoreInstanceState(container);
++	}
++
++	protected void drawableStateChanged() {}
++
++	public void drawableHotspotChanged(float x, float y) {}
++
++	protected boolean verifyDrawable(Drawable who) {
++		return who == getBackground();
++	}
++
++	public boolean onHoverEvent(MotionEvent event) {
++		return false;
++	}
++
++	public boolean onKeyPreIme(int keyCode, KeyEvent event) {
++		return false;
++	}
++
++	protected void onFocusChanged(boolean gainFocus, int direction, Rect previouslyFocusedRect) {}
++
++	protected void onWindowVisibilityChanged(int visibility) {}
++
++	public void onWindowSystemUiVisibilityChanged(int visible) {}
++
++	public void onRtlPropertiesChanged(int layoutDirection) {}
++
++	protected boolean fitSystemWindows(Rect insets) {
++		return false;
++	}
++
++	public WindowInsets dispatchApplyWindowInsets(WindowInsets insets) {
++		return insets;
++	}
++
++	public boolean onDragEvent(DragEvent event) {
++		return false;
++	}
++
++	public boolean isOpaque() {
++		return false;
++	}
++
++	public boolean hasOverlappingRendering() {
++		return true;
++	}
++
++	public void setZ(float z) {
++		setElevation(z);
++	}
++
++	public int getMeasuredHeightAndState() {
++		return measuredHeight;
++	}
++
++	private Rect clipBounds;
++
++	public void setClipBounds(Rect clipBounds) {
++		this.clipBounds = clipBounds != null ? new Rect(clipBounds) : null;
++	}
++
++	public Rect getClipBounds() {
++		return clipBounds != null ? new Rect(clipBounds) : null;
++	}
++
++	public void setLeftTopRightBottom(int left, int top, int right, int bottom) {
++		setLeft(left);
++		setTop(top);
++		setRight(right);
++		setBottom(bottom);
++	}
++
++	public void setTransitionAlpha(float alpha) {
++		setAlpha(alpha);
++	}
++
++	public void setTransitionVisibility(int visibility) {
++		setVisibility(visibility);
++	}
++
++	public void transformMatrixToLocal(Matrix matrix) {
++		matrix.preTranslate(-getLeft(), -getTop());
++	}
++
++	public void transformMatrixToGlobal(Matrix matrix) {
++		matrix.preTranslate(getLeft(), getTop());
++	}
++
++	public void setAnimationMatrix(Matrix matrix) {}
++
++	protected int computeHorizontalScrollOffset() {
++		return getScrollX();
++	}
++
++	public void requestUnbufferedDispatch(MotionEvent event) {}
++
++	public void requestUnbufferedDispatch(int source) {}
++
++	public void setFrameContentVelocity(float pixelsPerSecond) {}
++
++	public CharSequence getAccessibilityPaneTitle() {
++		return null;
++	}
++
++	public boolean isScreenReaderFocusable() {
++		return false;
++	}
++
++	public void setScreenReaderFocusable(boolean screenReaderFocusable) {}
++
++	public CharSequence getStateDescription() {
++		return null;
++	}
++
++	public void setStateDescription(CharSequence stateDescription) {}
++
++	public boolean isAccessibilityHeading() {
++		return false;
++	}
++
++	public void setAccessibilityTraversalAfter(int afterId) {}
++
++	public AccessibilityNodeInfo createAccessibilityNodeInfo() {
++		return null;
++	}
++
++	public void onInitializeAccessibilityNodeInfo(AccessibilityNodeInfo info) {}
++
++	public void onInitializeAccessibilityEvent(AccessibilityEvent event) {}
++
++	public void onPopulateAccessibilityEvent(AccessibilityEvent event) {}
++
++	public boolean dispatchPopulateAccessibilityEvent(AccessibilityEvent event) {
++		return false;
++	}
++
++	public void sendAccessibilityEventUnchecked(AccessibilityEvent event) {}
++
++	public String[] getReceiveContentMimeTypes() {
++		return null;
++	}
++
++	public void addFocusables(java.util.ArrayList<View> views, int direction) {
++		addFocusables(views, direction, 0);
++	}
++
++	public void addFocusables(java.util.ArrayList<View> views, int direction, int focusableMode) {
++		if (isFocusable())
++			views.add(this);
++	}
+ }
+diff --git a/src/api-impl/android/view/autofill/AutofillManager.java b/src/api-impl/android/view/autofill/AutofillManager.java
+index 9105598a..93a03334 100644
+--- a/src/api-impl/android/view/autofill/AutofillManager.java
++++ b/src/api-impl/android/view/autofill/AutofillManager.java
+@@ -18,4 +18,38 @@ public class AutofillManager {
+ 	public void notifyValueChanged(View view, int id, AutofillValue value) {}
+ 
+ 	public void notifyViewExited(View view, int id) {}
++
++	// there is no autofill service on the host, so report it as unavailable and ignore requests
++
++	public boolean isEnabled() {
++		return false;
++	}
++
++	public boolean isAutofillSupported() {
++		return false;
++	}
++
++	public boolean hasEnabledAutofillServices() {
++		return false;
++	}
++
++	public void cancel() {}
++
++	public void commit() {}
++
++	public void requestAutofill(View view) {}
++
++	public void requestAutofill(View view, int virtualId, Rect absBounds) {}
++
++	public void notifyViewEntered(View view) {}
++
++	public void notifyViewExited(View view) {}
++
++	public void notifyValueChanged(View view) {}
++
++	public void notifyViewVisibilityChanged(View view, boolean isVisible) {}
++
++	public void notifyViewVisibilityChanged(View view, int virtualId, boolean isVisible) {}
++
++	public void disableAutofillServices() {}
+ }

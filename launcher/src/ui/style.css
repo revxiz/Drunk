@@ -1,0 +1,67 @@
+@define-color surface #141619;
+@define-color surface-raised #1c1e22;
+@define-color control #24272c;
+@define-color control-hover #2c3036;
+@define-color control-active #33373e;
+@define-color divider #262a30;
+@define-color border #3a3f46;
+@define-color border-muted #2a2e34;
+@define-color text #e8e9eb;
+@define-color text-muted #b4b8be;
+@define-color text-subtle #8b9097;
+@define-color text-disabled #6f747b;
+@define-color accent #e5a54b;
+@define-color accent-hover #eab25f;
+@define-color accent-active #d9983e;
+@define-color accent-text #1a1205;
+@define-color accent-disabled #4a3d2a;
+@define-color accent-disabled-text #8a7c66;
+@define-color error-text #f09a8e;
+
+* { transition: none; }
+window, headerbar { background: @surface; color: @text; box-shadow: none; }
+headerbar { border-bottom: 1px solid @divider; }
+.title { font-size: 20px; font-weight: 600; }
+.text { color: @text-muted; }
+.status { color: @text-muted; font-size: 13px; }
+.status.error { color: @error-text; }
+
+.sidebar { background: @surface-raised; border-right: 1px solid @divider; padding: 12px 8px; min-width: 176px; }
+.sidebar row { border-radius: 8px; padding: 8px 12px; margin-bottom: 4px; color: @text-muted; background: transparent; }
+.sidebar row:hover { background: @control; color: @text; }
+.sidebar row:selected { background: @control-active; color: @text; }
+.sidebar row:focus-visible { outline: 2px solid @accent; outline-offset: -2px; }
+
+.page { padding: 24px; }
+.setting { min-height: 40px; }
+.setting-label { color: @text; }
+.setting-hint { color: @text-subtle; font-size: 13px; }
+.flag-name { font-family: monospace; color: @text; }
+.footer { border-top: 1px solid @divider; padding: 12px 24px; background: @surface; }
+
+.body button { border-radius: 8px; padding: 8px 16px; background: @control; color: @text;
+               border: 1px solid @border; box-shadow: none; background-image: none; }
+.body button:hover { background: @control-hover; }
+.body button:active { background: @control-active; }
+.body button:disabled { color: @text-disabled; background: @surface-raised; border-color: @border-muted; }
+.body button.primary { background: @accent; color: @accent-text; border-color: @accent; font-weight: 600; }
+.body button.primary:hover { background: @accent-hover; border-color: @accent-hover; }
+.body button.primary:active { background: @accent-active; }
+.body button.primary:disabled { background: @accent-disabled; color: @accent-disabled-text; border-color: @accent-disabled; }
+.body button:focus-visible, .body switch:focus-visible, .body scale:focus-visible { outline: 2px solid @accent; outline-offset: 2px; }
+.body dropdown > button { padding: 6px 12px; min-width: 160px; }
+.body entry { background: @control; color: @text; border: 1px solid @border; border-radius: 8px; padding: 6px 10px; box-shadow: none; min-height: 24px; }
+.body entry:focus-within { border-color: @accent; outline: 1px solid @accent; }
+.body entry placeholder { color: @text-subtle; }
+.body switch { background: @control-active; border: 1px solid @border; border-radius: 14px; }
+.body switch:checked { background: @accent; border-color: @accent; }
+.body switch slider { background: @text; border-radius: 12px; box-shadow: none; margin: 2px; min-width: 20px; min-height: 20px; }
+.body switch:checked slider { background: @accent-text; }
+.body scale trough { background: @control-active; border-radius: 4px; min-height: 4px; }
+.body scale highlight { background: @accent; border-radius: 4px; }
+.body scale slider { background: @text; border: none; border-radius: 8px; box-shadow: none; margin: -6px; min-width: 16px; min-height: 16px; }
+.body scale value { color: @text-muted; min-width: 36px; }
+.json-input, .json-input textview, .json-input text { background: @control; color: @text; border-radius: 8px; }
+popover contents { background: @surface-raised; color: @text; border: 1px solid @border; border-radius: 8px; }
+popover listview row:selected { background: @control-hover; }
+.body scrollbar slider { min-width: 6px; min-height: 6px; margin: 0; border-radius: 3px; background: @border; }

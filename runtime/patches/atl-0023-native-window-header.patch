@@ -1,0 +1,25 @@
+diff --git a/src/libandroid/native_window.h b/src/libandroid/native_window.h
+index de8186f..92ea3f1 100644
+--- a/src/libandroid/native_window.h
++++ b/src/libandroid/native_window.h
+@@ -10,11 +10,20 @@ struct ANativeWindow {
+ 	GtkWidget *surface_view_widget;
+ 	struct wl_display *wayland_display;
+ 	struct wl_surface *wayland_surface;
++	struct wl_subsurface *wayland_subsurface;
+ 	Display *x11_display;
+ 	gulong resize_handler;
++	GdkFrameClock *frame_clock;
++	gulong layout_handler;
++	GtkWidget *toplevel_window;
++	gulong fullscreen_handler;
++	gulong maximized_handler;
++	int position_x;
++	int position_y;
+ 	int refcount;
+ 	int width;
+ 	int height;
++	struct wl_surface *parent_surface; /* the toplevel surface the child surface sits on */
+ };
+ 
+ struct ANativeWindow *ANativeWindow_fromSurface(JNIEnv *env, jobject surface);

@@ -1,0 +1,169 @@
+diff --git a/pthread_wrapper/libpthread.c b/pthread_wrapper/libpthread.c
+index 3247a79..459982a 100644
+--- a/pthread_wrapper/libpthread.c
++++ b/pthread_wrapper/libpthread.c
+@@ -132,19 +132,30 @@ struct bionic_pthread_cleanup_t {
+ 
+ #define ARRAY_SIZE(x) (sizeof(x) / sizeof(x[0]))
+ 
+-// For checking, if our glibc version is mapped to memory.
+-// Used for sanity checking and static initialization below.
+-#define IS_MAPPED(x) is_mapped(x->glibc, sizeof(*x))
++// Whether the glibc object behind a bionic one exists yet. Every glibc object here comes from
++// mmap, so it is page aligned; a bionic object that was only statically initialized (or zeroed)
++// holds 0, 0x4000 or 0x8000 there instead. Checking that costs nothing, where asking the kernel
++// (mincore) cost a system call on every lock and unlock.
++#define IS_MAPPED(x) is_mapped(x->glibc)
+ 
+ // For handling static initialization.
+ #define INIT_IF_NOT_MAPPED(x, init) do { if (!IS_MAPPED(x)) init(x); } while(0)
+ 
+-static bool is_mapped(void *mem, const size_t sz)
++static inline bool is_mapped(const void *mem)
+ {
+-	const size_t ps = sysconf(_SC_PAGESIZE);
+-	assert(ps > 0);
+-	unsigned char vec[(sz + ps - 1) / ps];
+-	return !mincore(mem, sz, vec);
++	return (uintptr_t)mem >= 0x10000 && ((uintptr_t)mem & 0xfff) == 0;
++}
++
++// Install a freshly made glibc object unless another thread got there first: two threads taking a
++// statically initialized mutex for the first time must end up with the same one.
++static void publish_or_discard(void **slot, void *mine, size_t size)
++{
++	void *seen = __atomic_load_n(slot, __ATOMIC_ACQUIRE);
++	while (!is_mapped(seen)) {
++		if (__atomic_compare_exchange_n(slot, &seen, mine, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
++			return;
++	}
++	munmap(mine, size);
+ }
+ 
+ void bionic___pthread_cleanup_push(struct bionic_pthread_cleanup_t *c, void (*routine)(void*), void *arg)
+@@ -199,6 +210,7 @@ int bionic_sem_destroy(bionic_sem_t *sem)
+ 	if (IS_MAPPED(sem)) {
+ 		ret = sem_destroy(sem->glibc);
+ 		munmap(sem->glibc, sizeof(*sem->glibc));
++		sem->glibc = NULL;
+ 	}
+ 	return ret;
+ }
+@@ -207,8 +219,9 @@ static void default_sem_init(bionic_sem_t *sem)
+ {
+ 	// Apparently some android apps (hearthstone) do not call sem_init()
+ 	assert(sem);
+-	sem->glibc = mmap(NULL, sizeof(*sem->glibc), PROT_READ | PROT_WRITE, MAP_ANONYMOUS | MAP_PRIVATE, -1, 0);
+-	memset(sem->glibc, 0, sizeof(*sem->glibc));
++	sem_t *glibc = mmap(NULL, sizeof(*sem->glibc), PROT_READ | PROT_WRITE, MAP_ANONYMOUS | MAP_PRIVATE, -1, 0);
++	assert(glibc != MAP_FAILED);
++	publish_or_discard((void **)&sem->glibc, glibc, sizeof(*glibc));
+ }
+ 
+ int bionic_sem_init(bionic_sem_t *sem, int pshared, unsigned int value)
+@@ -262,6 +275,7 @@ int bionic_pthread_rwlock_destroy(bionic_rwlock_t *rwlock)
+ 	if (IS_MAPPED(rwlock)) {
+ 		ret = pthread_rwlock_destroy(rwlock->glibc);
+ 		munmap(rwlock->glibc, sizeof(*rwlock->glibc));
++		rwlock->glibc = NULL;
+ 	}
+ 	return ret;
+ 
+@@ -271,8 +285,9 @@ static void default_rwlock_init(bionic_rwlock_t *rwlock)
+ {
+ 	// Apparently some android apps/libs (Qt5) do not call pthread_rwlock_init()
+ 	assert(rwlock);
+-	rwlock->glibc = mmap(NULL, sizeof(*rwlock->glibc), PROT_READ | PROT_WRITE, MAP_ANONYMOUS | MAP_PRIVATE, -1, 0);
+-	memset(rwlock->glibc, 0, sizeof(*rwlock->glibc));
++	pthread_rwlock_t *glibc = mmap(NULL, sizeof(*rwlock->glibc), PROT_READ | PROT_WRITE, MAP_ANONYMOUS | MAP_PRIVATE, -1, 0);
++	assert(glibc != MAP_FAILED);
++	publish_or_discard((void **)&rwlock->glibc, glibc, sizeof(*glibc));
+ }
+ 
+ int bionic_pthread_rwlock_init(bionic_rwlock_t *restrict rwlock, const bionic_rwlockattr_t *restrict attr)
+@@ -316,6 +331,7 @@ int bionic_pthread_attr_destroy(bionic_attr_t *attr)
+ 	if (IS_MAPPED(attr)) {
+ 		ret = pthread_attr_destroy(attr->glibc);
+ 		munmap(attr->glibc, sizeof(*attr->glibc));
++		attr->glibc = NULL;
+ 	}
+ 	return ret;
+ }
+@@ -436,6 +452,7 @@ int bionic_pthread_mutexattr_destroy(bionic_mutexattr_t *attr)
+ 	if (IS_MAPPED(attr)) {
+ 		ret = pthread_mutexattr_destroy(attr->glibc);
+ 		munmap(attr->glibc, sizeof(*attr->glibc));
++		attr->glibc = NULL;
+ 	}
+ 	return ret;
+ }
+@@ -464,8 +481,10 @@ static void default_pthread_mutex_init(bionic_mutex_t *mutex)
+ 		if (memcmp(&bionic_mutex_init_map[i].bionic, mutex, sizeof(*mutex)))
+ 			continue;
+ 
+-		mutex->glibc = mmap(NULL, sizeof(*mutex->glibc), PROT_READ | PROT_WRITE, MAP_ANONYMOUS | MAP_PRIVATE, -1, 0);
+-		memcpy(mutex->glibc, &bionic_mutex_init_map[i].glibc, sizeof(bionic_mutex_init_map[i].glibc));
++		pthread_mutex_t *glibc = mmap(NULL, sizeof(*mutex->glibc), PROT_READ | PROT_WRITE, MAP_ANONYMOUS | MAP_PRIVATE, -1, 0);
++		assert(glibc != MAP_FAILED);
++		memcpy(glibc, &bionic_mutex_init_map[i].glibc, sizeof(bionic_mutex_init_map[i].glibc));
++		publish_or_discard((void **)&mutex->glibc, glibc, sizeof(*glibc));
+ 		return;
+ 	}
+ 
+@@ -480,6 +499,7 @@ int bionic_pthread_mutex_destroy(bionic_mutex_t *mutex)
+ 	if (IS_MAPPED(mutex)) {
+ 		ret = pthread_mutex_destroy(mutex->glibc);
+ 		munmap(mutex->glibc, sizeof(*mutex->glibc));
++		mutex->glibc = NULL;
+ 	}
+ 	return ret;
+ }
+@@ -529,6 +549,7 @@ int bionic_pthread_condattr_destroy(bionic_condattr_t *attr)
+ 	if (IS_MAPPED(attr)) {
+ 		ret = pthread_condattr_destroy(attr->glibc);
+ 		munmap(attr->glibc, sizeof(*attr->glibc));
++		attr->glibc = NULL;
+ 	}
+ 	return ret;
+ }
+@@ -555,8 +576,9 @@ int bionic_pthread_condattr_setclock(bionic_condattr_t *attr, clockid_t clock_id
+ static void default_pthread_cond_init(bionic_cond_t *cond)
+ {
+ 	assert(cond);
+-	cond->glibc = mmap(NULL, sizeof(*cond->glibc), PROT_READ | PROT_WRITE, MAP_ANONYMOUS | MAP_PRIVATE, -1, 0);
+-	memset(cond->glibc, 0, sizeof(*cond->glibc));
++	pthread_cond_t *glibc = mmap(NULL, sizeof(*cond->glibc), PROT_READ | PROT_WRITE, MAP_ANONYMOUS | MAP_PRIVATE, -1, 0);
++	assert(glibc != MAP_FAILED);
++	publish_or_discard((void **)&cond->glibc, glibc, sizeof(*glibc));
+ }
+ 
+ int bionic_pthread_cond_destroy(bionic_cond_t *cond)
+@@ -566,6 +588,7 @@ int bionic_pthread_cond_destroy(bionic_cond_t *cond)
+ 	if (IS_MAPPED(cond)) {
+ 		ret = pthread_cond_destroy(cond->glibc);
+ 		munmap(cond->glibc, sizeof(*cond->glibc));
++		cond->glibc = NULL;
+ 	}
+ 	return ret;
+ }
+@@ -644,18 +667,11 @@ int bionic_pthread_cond_timedwait_relative_np(bionic_cond_t *cond, bionic_mutex_
+ 	return bionic_pthread_cond_timedwait(cond, mutex, &tv);
+ }
+ 
++// the deadline is an absolute CLOCK_MONOTONIC time, whatever clock the condition was made with
+ int bionic_pthread_cond_timedwait_monotonic_np(bionic_cond_t *cond, bionic_mutex_t *mutex, const struct timespec *abstime)
+ {
+ 	assert(cond && mutex && abstime);
+-	struct timespec tv;
+-	clock_gettime(CLOCK_MONOTONIC, &tv);
+-	tv.tv_sec += abstime->tv_sec;
+-	tv.tv_nsec += abstime->tv_nsec;
+-	if (tv.tv_nsec >= 1000000000) {
+-		++tv.tv_sec;
+-		tv.tv_nsec -= 1000000000;
+-	}
+-	return bionic_pthread_cond_timedwait(cond, mutex, &tv);
++	return bionic_pthread_cond_clockwait(cond, mutex, CLOCK_MONOTONIC, abstime);
+ }
+ 
+ int bionic_pthread_cond_timedwait_monotonic(bionic_cond_t *cond, bionic_mutex_t *mutex, const struct timespec *abstime)

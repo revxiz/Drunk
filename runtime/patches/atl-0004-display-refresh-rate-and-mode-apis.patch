@@ -1,0 +1,139 @@
+diff --git a/src/api-impl-jni/content/android_content_Context.c b/src/api-impl-jni/content/android_content_Context.c
+index d1205b82..fdb1c732 100644
+--- a/src/api-impl-jni/content/android_content_Context.c
++++ b/src/api-impl-jni/content/android_content_Context.c
+@@ -27,6 +27,13 @@ static void monitor_changed_cb(GdkSurface *surface, GdkMonitor *monitor, jobject
+ 	if (!configuration)
+ 		configuration = _GET_STATIC_OBJ_FIELD(handle_cache.context.class, "sys_config", "Landroid/content/res/Configuration;");
+ 
++	int refresh_rate_mhz = gdk_monitor_get_refresh_rate(monitor);
++	if (refresh_rate_mhz > 0) {
++		jclass display_class = (*env)->FindClass(env, "android/view/Display");
++		(*env)->SetStaticFloatField(env, display_class, (*env)->GetStaticFieldID(env, display_class, "refresh_rate", "F"), refresh_rate_mhz / 1000.0f);
++		(*env)->DeleteLocalRef(env, display_class);
++	}
++
+ 	_SET_INT_FIELD(configuration, "screenWidthDp", geometry.width);
+ 	_SET_INT_FIELD(configuration, "screenHeightDp", geometry.height);
+ 	if (geometry.width >= 800 && geometry.height >= 800)
+@@ -226,7 +233,7 @@ static gboolean on_new_endpoint(Connector1 *connector, GDBusMethodInvocation *in
+ 	jobject context = _GET_STATIC_OBJ_FIELD(handle_cache.context.class, "this_application", "Landroid/app/Application;");
+ 	(*env)->CallVoidMethod(env, context, handle_cache.context.sendBroadcast, intent);
+ 	if ((*env)->ExceptionCheck(env)) {
+-		(*env)->ExceptionDescribe(env);
++		atl_report_exception(env);
+ 	}
+ 	return TRUE;
+ }
+@@ -251,7 +258,7 @@ static gboolean on_message(Connector1 *connector, GDBusMethodInvocation *invocat
+ 	jobject context = _GET_STATIC_OBJ_FIELD(handle_cache.context.class, "this_application", "Landroid/app/Application;");
+ 	(*env)->CallVoidMethod(env, context, handle_cache.context.sendBroadcast, intent);
+ 	if ((*env)->ExceptionCheck(env)) {
+-		(*env)->ExceptionDescribe(env);
++		atl_report_exception(env);
+ 	}
+ 	return TRUE;
+ }
+diff --git a/src/api-impl/android/view/Choreographer.java b/src/api-impl/android/view/Choreographer.java
+index 8c1af63f..13ef4a5b 100644
+--- a/src/api-impl/android/view/Choreographer.java
++++ b/src/api-impl/android/view/Choreographer.java
+@@ -144,8 +144,7 @@ public final class Choreographer {
+ 		}
+ 	}
+ 	private static float getRefreshRate() {
+-		/*DisplayInfo di = DisplayManagerGlobal.getInstance().getDisplayInfo(Display.DEFAULT_DISPLAY);*/
+-		return 60 /*di.refreshRate*/; // FIXME
++		return Display.refresh_rate;
+ 	}
+ 	/**
+ 	 * Gets the choreographer for the calling thread.  Must be called from
+diff --git a/src/api-impl/android/view/Display.java b/src/api-impl/android/view/Display.java
+index 01d86eee..faf7e5d8 100644
+--- a/src/api-impl/android/view/Display.java
++++ b/src/api-impl/android/view/Display.java
+@@ -8,6 +8,8 @@ public final class Display {
+ 
+ 	public static int window_width = 960;
+ 	public static int window_height = 540;
++	/* the monitor's refresh rate, set from native code */
++	public static float refresh_rate = 60;
+ 
+ 	// FIXME: what do we return here?
+ 	// we don't want to hardcode this stuff, but at the same time the apps can cache it
+@@ -41,7 +43,7 @@ public final class Display {
+ 	}
+ 
+ 	public float getRefreshRate() {
+-		return 60; // FIXME
++		return refresh_rate;
+ 	}
+ 
+ 	public long getAppVsyncOffsetNanos() {
+@@ -73,10 +75,15 @@ public final class Display {
+ 	}
+ 
+ 	public Display.Mode getMode() {
+-		return new Display.Mode();
++		return new Display.Mode(refresh_rate);
+ 	}
+ 
+ 	public static final class Mode {
++		private final float refresh_rate;
++
++		private Mode(float refresh_rate) {
++			this.refresh_rate = refresh_rate;
++		}
+ 
+ 		public int getPhysicalWidth() {
+ 			return window_width;
+@@ -85,9 +92,48 @@ public final class Display {
+ 		public int getPhysicalHeight() {
+ 			return window_height;
+ 		}
++
++		public int getModeId() {
++			return refresh_rate == Display.refresh_rate ? 1 : 2;
++		}
++
++		public float getRefreshRate() {
++			return refresh_rate;
++		}
++
++		public float[] getAlternativeRefreshRates() {
++			return new float[0];
++		}
++	}
++
++	/* a desktop monitor also runs anything up to its native rate; offer 60 as well like Android's high refresh panels */
++	public float[] getSupportedRefreshRates() {
++		if (refresh_rate > 61)
++			return new float[] {60, refresh_rate};
++		return new float[] {refresh_rate};
++	}
++
++	public int getState() {
++		return 2 /*STATE_ON*/;
++	}
++
++	public String getName() {
++		return "Built-in Screen";
++	}
++
++	public boolean isValid() {
++		return true;
++	}
++
++	public int getFlags() {
++		return 0;
+ 	}
+ 
+ 	public Mode[] getSupportedModes() {
+-		return new Mode[] {getMode()};
++		float[] rates = getSupportedRefreshRates();
++		Mode[] modes = new Mode[rates.length];
++		for (int i = 0; i < rates.length; i++)
++			modes[i] = new Mode(rates[i]);
++		return modes;
+ 	}
+ }

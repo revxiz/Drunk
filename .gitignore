@@ -1,0 +1,24 @@
+# Build outputs
+/target/
+__pycache__/
+*.pyc
+*.log
+
+# Local machine / developer-only notes and tooling
+/Agents/
+/docs/
+/drunk/
+/tools/install-runtime.sh
+/tools/run-debug.sh
+/tools/vmouse.py
+/tools/launcher-tests/test_launcher.py
+
+# AI agent / editor metadata
+AGENTS.md
+CLAUDE.md
+HANDOFF.md
+.claude/
+.codex/
+.cursor/
+.gemini/
+.vscode/

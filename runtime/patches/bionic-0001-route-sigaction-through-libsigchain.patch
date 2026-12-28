@@ -1,0 +1,43 @@
+diff --git a/libc/libc.c b/libc/libc.c
+index 0f57724..2f2b52c 100644
+--- a/libc/libc.c
++++ b/libc/libc.c
+@@ -1,6 +1,7 @@
+ #include "../wrapper/verbose.h"
+ #include <assert.h>
+ #include <dirent.h>
++#include <dlfcn.h>
+ #include <errno.h>
+ #include <fcntl.h>
+ #include <limits.h>
+@@ -272,6 +273,21 @@ int bionic_sigismember(const bionic_sigset_t *set, int sig)
+ 	return (int)((local_set[bit / LONG_BIT] >> (bit % LONG_BIT)) & 1);
+ }
+ 
++typedef int (*host_sigaction_fn)(int, const struct sigaction *, struct sigaction *);
++
++/* When running under ART, app handlers have to be registered through
++ * libsigchain so ART's own SIGSEGV handler (implicit null checks, stack
++ * overflow detection) stays first in the chain. Android enforces that by
++ * preloading libsigchain, which glibc can't do, so art_standalone exports
++ * sigchain_sigaction instead. Use it whenever it is loaded. */
++static host_sigaction_fn host_sigaction(void)
++{
++	static host_sigaction_fn sigchain_fn;
++	if (!sigchain_fn)
++		sigchain_fn = (host_sigaction_fn)dlsym(RTLD_DEFAULT, "sigchain_sigaction");
++	return sigchain_fn ? sigchain_fn : sigaction;
++}
++
+ int bionic_sigaction(int sig, const struct bionic_sigaction *restrict act, struct bionic_sigaction *restrict oact)
+ {
+ 	verbose("%d, %p, %p", sig, (void *)act, (void *)oact);
+@@ -298,7 +314,7 @@ int bionic_sigaction(int sig, const struct bionic_sigaction *restrict act, struc
+ 		}
+ 	}
+ 
+-	const int ret = sigaction(sig, (act ? &gact : NULL), (oact ? &goact : NULL));
++	const int ret = host_sigaction()(sig, (act ? &gact : NULL), (oact ? &goact : NULL));
+ 
+ 	if (oact) {
+ 		*oact = (struct bionic_sigaction){0};

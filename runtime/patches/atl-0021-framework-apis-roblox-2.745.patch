@@ -1,0 +1,2773 @@
+diff --git a/src/api-impl/android/app/ActivityManager.java b/src/api-impl/android/app/ActivityManager.java
+index 4fe0d85c..564ff282 100644
+--- a/src/api-impl/android/app/ActivityManager.java
++++ b/src/api-impl/android/app/ActivityManager.java
+@@ -47,14 +47,13 @@ public class ActivityManager {
+ 	public boolean isLowRamDevice() { return false; }
+ 
+ 	public static class MemoryInfo implements Parcelable {
+-		/* For now, just always report there's 10GB free RAM */
+-		public long availMem = 10000;
++		public long availMem;
+ 
+-		public long totalMem = 10000;
++		public long totalMem;
+ 
+-		public long threshold = 200;
++		public long threshold;
+ 
+-		public boolean lowMemory = false;
++		public boolean lowMemory;
+ 
+ 		public int describeContents() {
+ 			return 0;
+@@ -87,16 +86,42 @@ public class ActivityManager {
+ 		};
+ 	}
+ 
++	/* the host's RAM as /proc/meminfo has it; the threshold is where Android's low memory killer
++	 * would start on a device this size */
+ 	public void getMemoryInfo(MemoryInfo outInfo) {
+-		outInfo = new MemoryInfo();
++		long total = 0, available = 0;
++		try (java.io.BufferedReader reader = new java.io.BufferedReader(new java.io.FileReader("/proc/meminfo"))) {
++			String line;
++			while ((line = reader.readLine()) != null) {
++				if (line.startsWith("MemTotal:"))
++					total = meminfoKilobytes(line) * 1024;
++				else if (line.startsWith("MemAvailable:"))
++					available = meminfoKilobytes(line) * 1024;
++			}
++		} catch (java.io.IOException e) {
++		}
++		outInfo.totalMem = total;
++		outInfo.availMem = available;
++		outInfo.threshold = total / 16;
++		outInfo.lowMemory = total > 0 && available < outInfo.threshold;
++	}
++
++	private static long meminfoKilobytes(String line) {
++		String[] parts = line.trim().split("\\s+");
++		try {
++			return parts.length >= 2 ? Long.parseLong(parts[1]) : 0;
++		} catch (NumberFormatException e) {
++			return 0;
++		}
+ 	}
+ 
+ 	public ConfigurationInfo getDeviceConfigurationInfo() {
+ 		return new ConfigurationInfo();
+ 	}
+ 
+-	public int getMemoryClass() { return 20; }      // suggested heap size in MB
+-	public int getLargeMemoryClass() { return 60; } // value chosen arbitrarily
++	/* what this VM can actually give the app, which is what the memory class promises on Android */
++	public int getMemoryClass() { return (int)Math.min(Runtime.getRuntime().maxMemory() / (1024 * 1024), 512); }
++	public int getLargeMemoryClass() { return (int)(Runtime.getRuntime().maxMemory() / (1024 * 1024)); }
+ 
+ 	public static void getMyMemoryState(RunningAppProcessInfo outInfo) {}
+ 
+diff --git a/src/api-impl/android/app/PendingIntent.java b/src/api-impl/android/app/PendingIntent.java
+index 2aa51f6b..35e7eae1 100644
+--- a/src/api-impl/android/app/PendingIntent.java
++++ b/src/api-impl/android/app/PendingIntent.java
+@@ -5,6 +5,7 @@ import android.content.Context;
+ import android.content.Intent;
+ import android.content.IntentSender;
+ import android.os.Bundle;
++import android.os.Parcel;
+ import android.os.Parcelable;
+ import android.view.GestureDetector;
+ 
+@@ -73,4 +74,14 @@ public class PendingIntent implements Parcelable {
+ 	public static PendingIntent getForegroundService(Context context, int requestCode, Intent intent, int flags) {
+ 		return getService(context, requestCode, intent, flags);
+ 	}
++
++	public static final Parcelable.Creator<PendingIntent> CREATOR = new Parcelable.Creator<PendingIntent>() {
++		public PendingIntent createFromParcel(Parcel in) {
++			return null;
++		}
++
++		public PendingIntent[] newArray(int size) {
++			return new PendingIntent[size];
++		}
++	};
+ }
+diff --git a/src/api-impl/android/app/Service.java b/src/api-impl/android/app/Service.java
+index a3a52cde..d85fe170 100644
+--- a/src/api-impl/android/app/Service.java
++++ b/src/api-impl/android/app/Service.java
+@@ -64,4 +64,26 @@ public abstract class Service extends ContextWrapper {
+ 		super.attachBaseContext(newBase);
+ 		System.out.println("Service.attachBaseContext(" + newBase + ") called");
+ 	}
++
++	public boolean onUnbind(Intent intent) {
++		return false;
++	}
++
++	public void onRebind(Intent intent) {}
++
++	public void onTaskRemoved(Intent rootIntent) {}
++
++	public void onTrimMemory(int level) {}
++
++	public void onLowMemory() {}
++
++	public void onConfigurationChanged(android.content.res.Configuration newConfig) {}
++
++	public void startForeground(int id, Notification notification, int foregroundServiceType) {
++		startForeground(id, notification);
++	}
++
++	public final int getForegroundServiceType() {
++		return 0;
++	}
+ }
+diff --git a/src/api-impl/android/app/job/JobInfo.java b/src/api-impl/android/app/job/JobInfo.java
+index 19661252..a3e04a82 100644
+--- a/src/api-impl/android/app/job/JobInfo.java
++++ b/src/api-impl/android/app/job/JobInfo.java
+@@ -99,6 +99,50 @@ public class JobInfo {
+ 			return this;
+ 		}
+ 
++		public Builder setRequiredNetwork(android.net.NetworkRequest networkRequest) {
++			return this;
++		}
++
++		public Builder setImportantWhileForeground(boolean importantWhileForeground) {
++			return this;
++		}
++
++		public Builder setExpedited(boolean expedited) {
++			return this;
++		}
++
++		public Builder setUserInitiated(boolean userInitiated) {
++			return this;
++		}
++
++		public Builder setTraceTag(String traceTag) {
++			return this;
++		}
++
++		public Builder setPrefetch(boolean prefetch) {
++			return this;
++		}
++
++		public Builder setTriggerContentUpdateDelay(long durationMs) {
++			return this;
++		}
++
++		public Builder setTriggerContentMaxDelay(long durationMs) {
++			return this;
++		}
++
++		public Builder setTransientExtras(android.os.Bundle extras) {
++			return this;
++		}
++
++		public Builder setEstimatedNetworkBytes(long downloadBytes, long uploadBytes) {
++			return this;
++		}
++
++		public Builder setPeriodic(long intervalMillis, long flexMillis) {
++			return setPeriodic(intervalMillis);
++		}
++
+ 		public Builder setRequiresStorageNotLow(boolean requires_storage_not_low) {
+ 			return this;
+ 		}
+diff --git a/src/api-impl/android/app/job/JobParameters.java b/src/api-impl/android/app/job/JobParameters.java
+index 4031bda7..f111f048 100644
+--- a/src/api-impl/android/app/job/JobParameters.java
++++ b/src/api-impl/android/app/job/JobParameters.java
+@@ -25,4 +25,31 @@ public class JobParameters implements Parcelable {
+ 	public String[] getTriggeredContentAuthorities() {
+ 		return new String[0];
+ 	}
++
++	public static final int STOP_REASON_UNDEFINED = 0;
++	public static final int STOP_REASON_CANCELLED_BY_APP = 1;
++
++	public int getJobId() {
++		return jobInfo.getId();
++	}
++
++	public android.net.Network getNetwork() {
++		return new android.net.ConnectivityManager().getActiveNetwork();
++	}
++
++	public int getStopReason() {
++		return STOP_REASON_CANCELLED_BY_APP;
++	}
++
++	public boolean isOverrideDeadlineExpired() {
++		return false;
++	}
++
++	public boolean isExpeditedJob() {
++		return false;
++	}
++
++	public android.os.PersistableBundle getTransientExtrasBundle() {
++		return null;
++	}
+ }
+diff --git a/src/api-impl/android/app/job/JobScheduler.java b/src/api-impl/android/app/job/JobScheduler.java
+index 97eea92d..e8bb0e4f 100644
+--- a/src/api-impl/android/app/job/JobScheduler.java
++++ b/src/api-impl/android/app/job/JobScheduler.java
+@@ -81,4 +81,25 @@ public class JobScheduler {
+ 			});
+ 		}
+ 	}
++
++	public void cancelAll() {
++		for (Integer id : new ArrayList<>(pendingJobs.keySet()))
++			cancel(id);
++	}
++
++	public JobInfo getPendingJob(int jobId) {
++		return pendingJobs.get(jobId);
++	}
++
++	public JobScheduler forNamespace(String namespace) {
++		return this;
++	}
++
++	public String getNamespace() {
++		return null;
++	}
++
++	public int getPendingJobReason(int jobId) {
++		return 0; // PENDING_JOB_REASON_UNDEFINED
++	}
+ }
+diff --git a/src/api-impl/android/content/Intent.java b/src/api-impl/android/content/Intent.java
+index 3cf26dac..e3f06c51 100644
+--- a/src/api-impl/android/content/Intent.java
++++ b/src/api-impl/android/content/Intent.java
+@@ -6,6 +6,7 @@ import android.content.res.TypedArray;
+ import android.graphics.Rect;
+ import android.net.Uri;
+ import android.os.Bundle;
++import android.os.Parcel;
+ import android.os.Parcelable;
+ import android.util.AttributeSet;
+ import com.android.internal.R;
+@@ -935,4 +936,108 @@ public class Intent implements Parcelable {
+ 	public CharSequence getCharSequenceExtra(String name) {
+ 		return extras.getCharSequence(name);
+ 	}
++
++	public <T extends Serializable> T getSerializableExtra(String name, Class<T> clazz) {
++		Object value = extras.get(name);
++		return clazz.isInstance(value) ? clazz.cast(value) : null;
++	}
++
++	public <T> T getParcelableExtra(String name, Class<T> clazz) {
++		Object value = extras.get(name);
++		return clazz.isInstance(value) ? clazz.cast(value) : null;
++	}
++
++	public <T> java.util.ArrayList<T> getParcelableArrayListExtra(String name, Class<? extends T> clazz) {
++		Object value = extras.get(name);
++		return value instanceof java.util.ArrayList ? (java.util.ArrayList<T>)value : null;
++	}
++
++	public static Intent makeMainActivity(ComponentName mainActivity) {
++		Intent intent = new Intent("android.intent.action.MAIN");
++		intent.setComponent(mainActivity);
++		intent.addCategory("android.intent.category.LAUNCHER");
++		return intent;
++	}
++
++	public static Intent makeRestartActivityTask(ComponentName mainActivity) {
++		Intent intent = makeMainActivity(mainActivity);
++		intent.addFlags(0x10000000 | 0x00008000); // FLAG_ACTIVITY_NEW_TASK | FLAG_ACTIVITY_CLEAR_TASK
++		return intent;
++	}
++
++	public static final int URI_INTENT_SCHEME = 1 << 0;
++	public static final int URI_ANDROID_APP_SCHEME = 1 << 1;
++	public static final int URI_ALLOW_UNSAFE = 1 << 2;
++
++	/* the intent: URI form Chromium and Android use, covering what this Intent stores */
++	public String toUri(int flags) {
++		StringBuilder uri = new StringBuilder();
++		Uri data = getData();
++		if ((flags & URI_INTENT_SCHEME) != 0) {
++			uri.append("intent:");
++			if (data != null)
++				uri.append(data.toString().replaceFirst("^[a-zA-Z][a-zA-Z0-9+.-]*:", ""));
++		} else if (data != null) {
++			uri.append(data.toString());
++		}
++		uri.append("#Intent;");
++		if ((flags & URI_INTENT_SCHEME) != 0 && data != null && data.getScheme() != null)
++			uri.append("scheme=").append(data.getScheme()).append(';');
++		if (getAction() != null)
++			uri.append("action=").append(Uri.encode(getAction())).append(';');
++		if (getComponent() != null)
++			uri.append("component=").append(Uri.encode(getComponent().flattenToShortString(), "/")).append(';');
++		uri.append("end");
++		return uri.toString();
++	}
++
++	public static Intent parseUri(String uri, int flags) throws java.net.URISyntaxException {
++		int fragment = uri.lastIndexOf("#Intent;");
++		if (fragment < 0) {
++			if (uri.startsWith("intent:"))
++				throw new java.net.URISyntaxException(uri, "Intent URI has no #Intent; fragment");
++			return new Intent("android.intent.action.VIEW", Uri.parse(uri));
++		}
++		Intent intent = new Intent();
++		String data = uri.substring(0, fragment);
++		String scheme = null;
++		for (String part : uri.substring(fragment + 8).split(";")) {
++			if (part.equals("end"))
++				break;
++			int eq = part.indexOf('=');
++			if (eq < 0)
++				continue;
++			String key = part.substring(0, eq);
++			String value = Uri.decode(part.substring(eq + 1));
++			if (key.equals("action"))
++				intent.setAction(value);
++			else if (key.equals("scheme"))
++				scheme = value;
++			else if (key.equals("component"))
++				intent.setComponent(ComponentName.unflattenFromString(value));
++			else if (key.equals("package"))
++				intent.setPackage(value);
++			else if (key.startsWith("S."))
++				intent.putExtra(key.substring(2), value);
++		}
++		if (data.startsWith("intent:"))
++			data = data.substring(7);
++		if (!data.isEmpty())
++			intent.setData(Uri.parse(scheme != null ? scheme + ":" + data : data));
++		return intent;
++	}
++
++	public static Intent getIntent(String uri) throws java.net.URISyntaxException {
++		return parseUri(uri, 0);
++	}
++
++	public static final Parcelable.Creator<Intent> CREATOR = new Parcelable.Creator<Intent>() {
++		public Intent createFromParcel(Parcel in) {
++			return new Intent();
++		}
++
++		public Intent[] newArray(int size) {
++			return new Intent[size];
++		}
++	};
+ }
+diff --git a/src/api-impl/android/content/res/Resources.java b/src/api-impl/android/content/res/Resources.java
+index 0f7091fb..66e7b1c3 100644
+--- a/src/api-impl/android/content/res/Resources.java
++++ b/src/api-impl/android/content/res/Resources.java
+@@ -1704,6 +1704,28 @@ public class Resources {
+ 			}
+ 			mMetrics.scaledDensity = mMetrics.density * mConfiguration.fontScale;
+ 
++			// Android always knows the screen size; without it apps fall back to phone layouts and
++			// resource qualifiers (sw600dp, large) never match
++			if (mConfiguration.screenWidthDp == Configuration.SCREEN_WIDTH_DP_UNDEFINED && mMetrics.widthPixels > 0 && mMetrics.density > 0) {
++				mConfiguration.screenWidthDp = (int)(mMetrics.widthPixels / mMetrics.density);
++				mConfiguration.screenHeightDp = (int)(mMetrics.heightPixels / mMetrics.density);
++			}
++			if (mConfiguration.smallestScreenWidthDp == Configuration.SMALLEST_SCREEN_WIDTH_DP_UNDEFINED && mConfiguration.screenWidthDp > 0)
++				mConfiguration.smallestScreenWidthDp = Math.min(mConfiguration.screenWidthDp, mConfiguration.screenHeightDp);
++			if ((mConfiguration.screenLayout & Configuration.SCREENLAYOUT_SIZE_MASK) == Configuration.SCREENLAYOUT_SIZE_UNDEFINED && mConfiguration.screenWidthDp > 0) {
++				int longSide = Math.max(mConfiguration.screenWidthDp, mConfiguration.screenHeightDp);
++				int shortSide = Math.min(mConfiguration.screenWidthDp, mConfiguration.screenHeightDp);
++				int size = longSide >= 960 && shortSide >= 720 ? Configuration.SCREENLAYOUT_SIZE_XLARGE
++				         : longSide >= 640 && shortSide >= 480 ? Configuration.SCREENLAYOUT_SIZE_LARGE
++				         : longSide >= 470 && shortSide >= 320 ? Configuration.SCREENLAYOUT_SIZE_NORMAL
++				                                                : Configuration.SCREENLAYOUT_SIZE_SMALL;
++				boolean isLong = longSide * 3 / 5 >= shortSide - 1;
++				mConfiguration.screenLayout = (mConfiguration.screenLayout & ~(Configuration.SCREENLAYOUT_SIZE_MASK | Configuration.SCREENLAYOUT_LONG_MASK))
++				                            | size | (isLong ? Configuration.SCREENLAYOUT_LONG_YES : Configuration.SCREENLAYOUT_LONG_NO);
++			}
++			if (mConfiguration.orientation == Configuration.ORIENTATION_UNDEFINED && mMetrics.widthPixels > 0)
++				mConfiguration.orientation = mMetrics.widthPixels > mMetrics.heightPixels ? Configuration.ORIENTATION_LANDSCAPE : Configuration.ORIENTATION_PORTRAIT;
++
+ 			String locale = null;
+ 			if (mConfiguration.locale != null) {
+ 				locale = mConfiguration.locale.getLanguage();
+diff --git a/src/api-impl/android/graphics/SurfaceTexture.java b/src/api-impl/android/graphics/SurfaceTexture.java
+index 1be3b780..75087f28 100644
+--- a/src/api-impl/android/graphics/SurfaceTexture.java
++++ b/src/api-impl/android/graphics/SurfaceTexture.java
+@@ -1,12 +1,71 @@
+ package android.graphics;
+ 
++import android.os.Handler;
++
+ public class SurfaceTexture {
+ 
+-	public static interface OnFrameAvailableListener {}
++	public static interface OnFrameAvailableListener {
++		void onFrameAvailable(SurfaceTexture surfaceTexture);
++	}
++
++	public static class OutOfResourcesException extends IllegalStateException {
++		public OutOfResourcesException() {}
++
++		public OutOfResourcesException(String name) {
++			super(name);
++		}
++	}
++
++	private final int texName;
++	private boolean released;
+ 
+-	public SurfaceTexture(int texName) {}
++	public SurfaceTexture(int texName) {
++		this.texName = texName;
++	}
++
++	public SurfaceTexture(int texName, boolean singleBufferMode) {
++		this(texName);
++	}
++
++	public SurfaceTexture(boolean singleBufferMode) {
++		this(0);
++	}
+ 
+ 	public void setOnFrameAvailableListener(OnFrameAvailableListener listener) {}
+ 
+-	public void release() {}
++	public void setOnFrameAvailableListener(OnFrameAvailableListener listener, Handler handler) {}
++
++	/* no producer ever queues a buffer here (no camera or decoder output path), so there is never a new frame */
++	public void setDefaultBufferSize(int width, int height) {}
++
++	public void updateTexImage() {}
++
++	public void releaseTexImage() {}
++
++	public void detachFromGLContext() {}
++
++	public void attachToGLContext(int texName) {}
++
++	public void getTransformMatrix(float[] mtx) {
++		if (mtx.length != 16)
++			throw new IllegalArgumentException();
++		for (int i = 0; i < 16; i++)
++			mtx[i] = (i % 5 == 0) ? 1.0f : 0.0f;
++	}
++
++	public long getTimestamp() {
++		return 0;
++	}
++
++	public long getDataSpace() {
++		return 0;
++	}
++
++	public boolean isReleased() {
++		return released;
++	}
++
++	public void release() {
++		released = true;
++	}
+ }
+diff --git a/src/api-impl/android/media/AudioDeviceInfo.java b/src/api-impl/android/media/AudioDeviceInfo.java
+index 51fce91f..5dee9c82 100644
+--- a/src/api-impl/android/media/AudioDeviceInfo.java
++++ b/src/api-impl/android/media/AudioDeviceInfo.java
+@@ -1,4 +1,82 @@
+ package android.media;
+ 
+-public class AudioDeviceInfo {
++public final class AudioDeviceInfo {
++	public static final int TYPE_UNKNOWN = 0;
++	public static final int TYPE_BUILTIN_EARPIECE = 1;
++	public static final int TYPE_BUILTIN_SPEAKER = 2;
++	public static final int TYPE_WIRED_HEADSET = 3;
++	public static final int TYPE_WIRED_HEADPHONES = 4;
++	public static final int TYPE_BLUETOOTH_SCO = 7;
++	public static final int TYPE_BLUETOOTH_A2DP = 8;
++	public static final int TYPE_USB_DEVICE = 11;
++	public static final int TYPE_BUILTIN_MIC = 15;
++	public static final int TYPE_USB_HEADSET = 22;
++
++	/* the host's default sink and source, which is all the PulseAudio/PipeWire default devices expose */
++	static final AudioDeviceInfo SPEAKER = new AudioDeviceInfo(1, TYPE_BUILTIN_SPEAKER, false);
++	static final AudioDeviceInfo MICROPHONE = new AudioDeviceInfo(2, TYPE_BUILTIN_MIC, true);
++
++	private final int id;
++	private final int type;
++	private final boolean source;
++
++	private AudioDeviceInfo(int id, int type, boolean source) {
++		this.id = id;
++		this.type = type;
++		this.source = source;
++	}
++
++	public int getId() {
++		return id;
++	}
++
++	public int getType() {
++		return type;
++	}
++
++	public CharSequence getProductName() {
++		return source ? "Default input" : "Default output";
++	}
++
++	public String getAddress() {
++		return "";
++	}
++
++	public boolean isSource() {
++		return source;
++	}
++
++	public boolean isSink() {
++		return !source;
++	}
++
++	public int[] getSampleRates() {
++		return new int[] {44100, 48000};
++	}
++
++	public int[] getChannelCounts() {
++		return source ? new int[] {1, 2} : new int[] {2};
++	}
++
++	public int[] getChannelMasks() {
++		return source ? new int[] {AudioFormat.CHANNEL_IN_MONO, AudioFormat.CHANNEL_IN_STEREO} : new int[] {AudioFormat.CHANNEL_OUT_STEREO};
++	}
++
++	public int[] getChannelIndexMasks() {
++		return new int[0];
++	}
++
++	public int[] getEncodings() {
++		return new int[] {AudioFormat.ENCODING_PCM_16BIT, AudioFormat.ENCODING_PCM_FLOAT};
++	}
++
++	@Override
++	public boolean equals(Object other) {
++		return other instanceof AudioDeviceInfo && ((AudioDeviceInfo)other).id == id;
++	}
++
++	@Override
++	public int hashCode() {
++		return id;
++	}
+ }
+diff --git a/src/api-impl/android/media/AudioFormat.java b/src/api-impl/android/media/AudioFormat.java
+index 63c092df..a0bf7454 100644
+--- a/src/api-impl/android/media/AudioFormat.java
++++ b/src/api-impl/android/media/AudioFormat.java
+@@ -29,4 +29,43 @@ public class AudioFormat {
+ 			return audioFormat;
+ 		}
+ 	}
++
++	public static final int ENCODING_INVALID = 0;
++	public static final int ENCODING_DEFAULT = 1;
++	public static final int ENCODING_PCM_16BIT = 2;
++	public static final int ENCODING_PCM_8BIT = 3;
++	public static final int ENCODING_PCM_FLOAT = 4;
++	public static final int ENCODING_PCM_24BIT_PACKED = 21;
++	public static final int ENCODING_PCM_32BIT = 22;
++
++	public static final int CHANNEL_INVALID = 0;
++	public static final int CHANNEL_OUT_DEFAULT = 1;
++	public static final int CHANNEL_OUT_FRONT_LEFT = 0x4;
++	public static final int CHANNEL_OUT_FRONT_RIGHT = 0x8;
++	public static final int CHANNEL_OUT_MONO = CHANNEL_OUT_FRONT_LEFT;
++	public static final int CHANNEL_OUT_STEREO = CHANNEL_OUT_FRONT_LEFT | CHANNEL_OUT_FRONT_RIGHT;
++	public static final int CHANNEL_IN_DEFAULT = 1;
++	public static final int CHANNEL_IN_LEFT = 0x4;
++	public static final int CHANNEL_IN_RIGHT = 0x8;
++	public static final int CHANNEL_IN_FRONT = 0x10;
++	public static final int CHANNEL_IN_MONO = CHANNEL_IN_FRONT;
++	public static final int CHANNEL_IN_STEREO = CHANNEL_IN_LEFT | CHANNEL_IN_RIGHT;
++
++	public static final int SAMPLE_RATE_UNSPECIFIED = 0;
++
++	public int getSampleRate() {
++		return sampleRate;
++	}
++
++	public int getChannelMask() {
++		return channelMask;
++	}
++
++	public int getEncoding() {
++		return encoding;
++	}
++
++	public int getChannelCount() {
++		return Integer.bitCount(channelMask);
++	}
+ }
+diff --git a/src/api-impl/android/media/MediaCodecInfo.java b/src/api-impl/android/media/MediaCodecInfo.java
+index ecc4b091..bacb249c 100644
+--- a/src/api-impl/android/media/MediaCodecInfo.java
++++ b/src/api-impl/android/media/MediaCodecInfo.java
+@@ -14,6 +14,27 @@ public class MediaCodecInfo {
+ 		return name;
+ 	}
+ 
++	/* decoding happens in software (FFmpeg/GStreamer behind ATL's MediaCodec) */
++	public boolean isAlias() {
++		return false;
++	}
++
++	public boolean isHardwareAccelerated() {
++		return false;
++	}
++
++	public boolean isSoftwareOnly() {
++		return true;
++	}
++
++	public boolean isVendor() {
++		return false;
++	}
++
++	public String getCanonicalName() {
++		return getName();
++	}
++
+ 	public boolean isEncoder() {
+ 		return false;
+ 	}
+@@ -193,6 +214,42 @@ public class MediaCodecInfo {
+ 		public boolean areSizeAndRateSupported(int width, int height, double frameRate) {
+ 			return width > 0 && height > 0 && frameRate > 0;
+ 		}
++
++		public boolean isSizeSupported(int width, int height) {
++			return getSupportedWidths().contains(width) && getSupportedHeights().contains(height);
++		}
++
++		public android.util.Range<Integer> getBitrateRange() {
++			return new android.util.Range<Integer>(1, 120_000_000);
++		}
++
++		public android.util.Range<Integer> getSupportedWidths() {
++			return new android.util.Range<Integer>(2, 8192);
++		}
++
++		public android.util.Range<Integer> getSupportedHeights() {
++			return new android.util.Range<Integer>(2, 8192);
++		}
++
++		public android.util.Range<Integer> getSupportedWidthsFor(int height) {
++			return getSupportedWidths();
++		}
++
++		public android.util.Range<Integer> getSupportedHeightsFor(int width) {
++			return getSupportedHeights();
++		}
++
++		public android.util.Range<Integer> getSupportedFrameRates() {
++			return new android.util.Range<Integer>(0, 960);
++		}
++
++		public android.util.Range<Double> getSupportedFrameRatesFor(int width, int height) {
++			return new android.util.Range<Double>(0.0, 960.0);
++		}
++
++		public android.util.Range<Double> getAchievableFrameRatesFor(int width, int height) {
++			return null;
++		}
+ 	}
+ 
+ 	public static class AudioCapabilities {
+diff --git a/src/api-impl/android/net/Uri.java b/src/api-impl/android/net/Uri.java
+index 57600912..418f4150 100644
+--- a/src/api-impl/android/net/Uri.java
++++ b/src/api-impl/android/net/Uri.java
+@@ -18,6 +18,7 @@ package android.net;
+ 
+ import android.annotation.SystemApi;
+ import android.os.Environment;
++import android.os.Parcel;
+ import android.os.Parcelable;
+ import android.util.Log;
+ import java.io.File;
+@@ -2257,4 +2258,15 @@ public abstract class Uri implements Parcelable, Comparable<Uri> {
+ 
+ 		return true;
+ 	}
++
++	public static final Parcelable.Creator<Uri> CREATOR = new Parcelable.Creator<Uri>() {
++		public Uri createFromParcel(Parcel in) {
++			String text = in.readString();
++			return text != null ? Uri.parse(text) : Uri.EMPTY;
++		}
++
++		public Uri[] newArray(int size) {
++			return new Uri[size];
++		}
++	};
+ }
+diff --git a/src/api-impl/android/net/http/SslError.java b/src/api-impl/android/net/http/SslError.java
+new file mode 100644
+index 00000000..56a4f7fe
+--- /dev/null
++++ b/src/api-impl/android/net/http/SslError.java
+@@ -0,0 +1,32 @@
++package android.net.http;
++
++import java.security.cert.X509Certificate;
++
++public class SslError {
++	public static final int SSL_NOTYETVALID = 0;
++	public static final int SSL_EXPIRED = 1;
++	public static final int SSL_IDMISMATCH = 2;
++	public static final int SSL_UNTRUSTED = 3;
++	public static final int SSL_DATE_INVALID = 4;
++	public static final int SSL_INVALID = 5;
++
++	private final int error;
++	private final String url;
++
++	public SslError(int error, X509Certificate certificate, String url) {
++		this.error = error;
++		this.url = url;
++	}
++
++	public int getPrimaryError() {
++		return error;
++	}
++
++	public boolean hasError(int error) {
++		return this.error == error;
++	}
++
++	public String getUrl() {
++		return url;
++	}
++}
+diff --git a/src/api-impl/android/os/BaseBundle.java b/src/api-impl/android/os/BaseBundle.java
+index 2e2ff5dc..93bd0693 100644
+--- a/src/api-impl/android/os/BaseBundle.java
++++ b/src/api-impl/android/os/BaseBundle.java
+@@ -368,4 +368,60 @@ public class BaseBundle {
+ 			return null;
+ 		}
+ 	}
++
++	public double getDouble(String key) {
++		return getDouble(key, 0.0);
++	}
++
++	public double getDouble(String key, double defaultValue) {
++		Object o = mMap.get(key);
++		if (o == null)
++			return defaultValue;
++		try {
++			return (Double)o;
++		} catch (ClassCastException e) {
++			typeWarning(key, o, "Double", defaultValue, e);
++			return defaultValue;
++		}
++	}
++
++	public void putDouble(String key, double value) {
++		mMap.put(key, value);
++	}
++
++	public double[] getDoubleArray(String key) {
++		Object o = mMap.get(key);
++		if (o == null)
++			return null;
++		try {
++			return (double[])o;
++		} catch (ClassCastException e) {
++			typeWarning(key, o, "double[]", e);
++			return null;
++		}
++	}
++
++	public void putDoubleArray(String key, double[] value) {
++		mMap.put(key, value);
++	}
++
++	public boolean[] getBooleanArray(String key) {
++		Object o = mMap.get(key);
++		if (o == null)
++			return null;
++		try {
++			return (boolean[])o;
++		} catch (ClassCastException e) {
++			typeWarning(key, o, "boolean[]", e);
++			return null;
++		}
++	}
++
++	public void putBooleanArray(String key, boolean[] value) {
++		mMap.put(key, value);
++	}
++
++	public void putAll(PersistableBundle bundle) {
++		mMap.putAll(bundle.mMap);
++	}
+ }
+diff --git a/src/api-impl/android/os/BatteryManager.java b/src/api-impl/android/os/BatteryManager.java
+index 10d720ad..db9958fe 100644
+--- a/src/api-impl/android/os/BatteryManager.java
++++ b/src/api-impl/android/os/BatteryManager.java
+@@ -9,4 +9,20 @@ public class BatteryManager {
+ 	public boolean isCharging() {
+ 		return false;
+ 	}
++
++	public static final int BATTERY_PROPERTY_CHARGE_COUNTER = 1;
++	public static final int BATTERY_PROPERTY_CURRENT_NOW = 2;
++	public static final int BATTERY_PROPERTY_CURRENT_AVERAGE = 3;
++	public static final int BATTERY_PROPERTY_CAPACITY = 4;
++	public static final int BATTERY_PROPERTY_ENERGY_COUNTER = 5;
++	public static final int BATTERY_PROPERTY_STATUS = 6;
++
++	/* Long.MIN_VALUE is what Android returns for a property the device can't report */
++	public long getLongProperty(int id) {
++		return Long.MIN_VALUE;
++	}
++
++	public long computeChargeTimeRemaining() {
++		return -1;
++	}
+ }
+diff --git a/src/api-impl/android/os/Binder.java b/src/api-impl/android/os/Binder.java
+index 2b21dd2d..e9702459 100644
+--- a/src/api-impl/android/os/Binder.java
++++ b/src/api-impl/android/os/Binder.java
+@@ -31,7 +31,21 @@ public class Binder implements IBinder {
+ 	public IInterface queryLocalInterface(String descriptor) { return null; }
+ 
+ 	@Override
+-	public boolean transact(int code, Parcel data, Parcel reply, int flags) { return false; }
++	public boolean transact(int code, Parcel data, Parcel reply, int flags) {
++		return onTransact(code, data, reply, flags);
++	}
++
++	protected boolean onTransact(int code, Parcel data, Parcel reply, int flags) {
++		return false;
++	}
++
++	public static int getCallingUserId() {
++		return 0;
++	}
++
++	public static UserHandle getCallingUserHandle() {
++		return new UserHandle(0);
++	}
+ 
+ 	public static int getCallingUid() { return ATLLoadedApp.getPrimaryApplication().pkg.applicationInfo.uid; }
+ 
+diff --git a/src/api-impl/android/os/Build.java b/src/api-impl/android/os/Build.java
+index 6b182daf..2f9ee56b 100644
+--- a/src/api-impl/android/os/Build.java
++++ b/src/api-impl/android/os/Build.java
+@@ -69,7 +69,7 @@ public class Build {
+ 	/**
+ 	 * The manufacturer of the product/hardware.
+ 	 */
+-	public static final String MANUFACTURER = "HTC" /* HTC picked at random; getString("ro.product.manufacturer")*/;
++	public static final String MANUFACTURER = SystemProperties.get("ro.product.manufacturer", "HTC" /* picked at random */);
+ 
+ 	/**
+ 	 * The brand (e.g., carrier) the software is customized for, if any.
+@@ -101,6 +101,10 @@ public class Build {
+ 	 * The name of the hardware (from the kernel command line or /proc).
+ 	 */
+ 	public static final String HARDWARE = getString("ro.hardware");
++	public static final String SKU = getString("ro.boot.hardware.sku");
++	public static final String ODM_SKU = getString("ro.boot.product.hardware.sku");
++	public static final String SOC_MANUFACTURER = getString("ro.soc.manufacturer");
++	public static final String SOC_MODEL = getString("ro.soc.model");
+ 
+ 	/**
+ 	 * A hardware serial number, if available.  Alphanumeric only, case-insensitive.
+diff --git a/src/api-impl/android/os/Bundle.java b/src/api-impl/android/os/Bundle.java
+index 5c4f032a..4ea6c129 100644
+--- a/src/api-impl/android/os/Bundle.java
++++ b/src/api-impl/android/os/Bundle.java
+@@ -1173,4 +1173,42 @@ public final class Bundle extends BaseBundle implements Cloneable, Parcelable {
+ 			return new Bundle[size];
+ 		}
+ 	};
++
++	public <T> T getParcelable(String key, Class<T> clazz) {
++		Object value = mMap.get(key);
++		return clazz.isInstance(value) ? clazz.cast(value) : null;
++	}
++
++	public <T extends Serializable> T getSerializable(String key, Class<T> clazz) {
++		Object value = mMap.get(key);
++		return clazz.isInstance(value) ? clazz.cast(value) : null;
++	}
++
++	public <T> ArrayList<T> getParcelableArrayList(String key, Class<? extends T> clazz) {
++		Object value = mMap.get(key);
++		return value instanceof ArrayList ? (ArrayList<T>)value : null;
++	}
++
++	public <T> T[] getParcelableArray(String key, Class<T> clazz) {
++		Object value = mMap.get(key);
++		return value instanceof Object[] ? (T[])value : null;
++	}
++
++	public void putSize(String key, android.util.Size value) {
++		mMap.put(key, value);
++	}
++
++	public void putSizeF(String key, android.util.SizeF value) {
++		mMap.put(key, value);
++	}
++
++	public android.util.Size getSize(String key) {
++		Object value = mMap.get(key);
++		return value instanceof android.util.Size ? (android.util.Size)value : null;
++	}
++
++	public android.util.SizeF getSizeF(String key) {
++		Object value = mMap.get(key);
++		return value instanceof android.util.SizeF ? (android.util.SizeF)value : null;
++	}
+ }
+diff --git a/src/api-impl/android/os/Handler.java b/src/api-impl/android/os/Handler.java
+index 0036335d..b9088030 100644
+--- a/src/api-impl/android/os/Handler.java
++++ b/src/api-impl/android/os/Handler.java
+@@ -383,6 +383,10 @@ public class Handler {
+ 	 *         if the looper is quit before the delivery time of the message
+ 	 *         occurs then the message will be dropped.
+ 	 */
++	public final boolean postDelayed(Runnable r, Object token, long delayMillis) {
++		return postAtTime(r, token, SystemClock.uptimeMillis() + delayMillis);
++	}
++
+ 	public final boolean postDelayed(Runnable r, long delayMillis) {
+ 		return sendMessageDelayed(getPostMessage(r), delayMillis);
+ 	}
+diff --git a/src/api-impl/android/os/IBinder.java b/src/api-impl/android/os/IBinder.java
+index de9a0eee..b0c85d22 100644
+--- a/src/api-impl/android/os/IBinder.java
++++ b/src/api-impl/android/os/IBinder.java
+@@ -1,12 +1,36 @@
+ package android.os;
+ 
+ public interface IBinder {
++	public static final int FIRST_CALL_TRANSACTION = 0x00000001;
++	public static final int LAST_CALL_TRANSACTION = 0x00ffffff;
++	public static final int FLAG_ONEWAY = 0x00000001;
+ 
+-	public interface DeathRecipient {}
++	public interface DeathRecipient {
++		public void binderDied();
++
++		public default void binderDied(IBinder who) {
++			binderDied();
++		}
++	}
+ 
+ 	public IInterface queryLocalInterface(String descriptor);
+ 
+ 	public boolean transact(int code, Parcel data, Parcel reply, int flags);
+ 
+ 	public String getInterfaceDescriptor();
++
++	/* everything lives in one process here, so a binder never dies under its user */
++	public default void linkToDeath(DeathRecipient recipient, int flags) {}
++
++	public default boolean unlinkToDeath(DeathRecipient recipient, int flags) {
++		return true;
++	}
++
++	public default boolean isBinderAlive() {
++		return true;
++	}
++
++	public default boolean pingBinder() {
++		return true;
++	}
+ }
+diff --git a/src/api-impl/android/os/Parcelable.java b/src/api-impl/android/os/Parcelable.java
+index 97871d7c..7ab1dcb2 100644
+--- a/src/api-impl/android/os/Parcelable.java
++++ b/src/api-impl/android/os/Parcelable.java
+@@ -9,7 +9,11 @@ public interface Parcelable {
+ 		public T[] newArray(int size);
+ 	}
+ 
+-	public static interface ClassLoaderCreator<T> extends Creator<T> {}
++	public static interface ClassLoaderCreator<T> extends Creator<T> {
++		public default T createFromParcel(Parcel source, ClassLoader loader) {
++			return createFromParcel(source);
++		}
++	}
+ 
+ 	// unlike AOSP, we have a default implementations, so we don't need to stub it in every individual class
+ 	public default int describeContents() {
+diff --git a/src/api-impl/android/os/PersistableBundle.java b/src/api-impl/android/os/PersistableBundle.java
+index 55c531e7..ac30e76d 100644
+--- a/src/api-impl/android/os/PersistableBundle.java
++++ b/src/api-impl/android/os/PersistableBundle.java
+@@ -6,4 +6,43 @@ public class PersistableBundle extends BaseBundle {
+ 	public synchronized String toString() {
+ 		return "PersistableBundle[" + mMap.toString() + "]";
+ 	}
++
++	public static final PersistableBundle EMPTY = new PersistableBundle();
++
++	public PersistableBundle() {}
++
++	public PersistableBundle(int capacity) {}
++
++	public PersistableBundle(PersistableBundle bundle) {
++		mMap.putAll(bundle.mMap);
++	}
++
++	public PersistableBundle getPersistableBundle(String key) {
++		Object o = mMap.get(key);
++		return o instanceof PersistableBundle ? (PersistableBundle)o : null;
++	}
++
++	public void putPersistableBundle(String key, PersistableBundle value) {
++		mMap.put(key, value);
++	}
++
++	public Object clone() {
++		return new PersistableBundle(this);
++	}
++
++	public int describeContents() {
++		return 0;
++	}
++
++	public void writeToParcel(Parcel parcel, int flags) {}
++
++	public static final Parcelable.Creator<PersistableBundle> CREATOR = new Parcelable.Creator<PersistableBundle>() {
++		public PersistableBundle createFromParcel(Parcel in) {
++			return new PersistableBundle();
++		}
++
++		public PersistableBundle[] newArray(int size) {
++			return new PersistableBundle[size];
++		}
++	};
+ }
+diff --git a/src/api-impl/android/os/PowerManager.java b/src/api-impl/android/os/PowerManager.java
+index 7d56e311..64eb7bc9 100644
+--- a/src/api-impl/android/os/PowerManager.java
++++ b/src/api-impl/android/os/PowerManager.java
+@@ -30,6 +30,12 @@ public final class PowerManager {
+ 			return held;
+ 		}
+ 
++		public void release(int flags) {
++			release();
++		}
++
++		public void setWorkSource(WorkSource ws) {}
++
+ 		public void acquire(long timeout) {
+ 			acquire();
+ 			new Thread(new Runnable() {
+@@ -80,4 +86,40 @@ public final class PowerManager {
+ 	public boolean isWakeLockLevelSupported(int level) {
+ 		return false;
+ 	}
++
++	public static final int THERMAL_STATUS_NONE = 0;
++	public static final int THERMAL_STATUS_LIGHT = 1;
++	public static final int THERMAL_STATUS_MODERATE = 2;
++	public static final int THERMAL_STATUS_SEVERE = 3;
++	public static final int THERMAL_STATUS_CRITICAL = 4;
++	public static final int THERMAL_STATUS_EMERGENCY = 5;
++	public static final int THERMAL_STATUS_SHUTDOWN = 6;
++
++	/* a desktop manages its own cooling; reporting heat would only make apps lower their quality.
++	 * OnThermalStatusChangedListener (API 29) is intentionally omitted here because R8 emits a
++	 * stub class for it inside APKs with minSdk < 29, and having the same class in api-impl.jar
++	 * causes ART to reject AOT .oat files as having duplicate boot/app classes. */
++	public int getCurrentThermalStatus() {
++		return THERMAL_STATUS_NONE;
++	}
++
++	public float getThermalHeadroom(int forecastSeconds) {
++		return 0.0f;
++	}
++
++	public boolean isSustainedPerformanceModeSupported() {
++		return false;
++	}
++
++	public boolean isDeviceLightIdleMode() {
++		return false;
++	}
++
++	public boolean isLowPowerStandbyEnabled() {
++		return false;
++	}
++
++	public boolean isBatteryDischargePredictionPersonalized() {
++		return false;
++	}
+ }
+diff --git a/src/api-impl/android/os/RemoteCallbackList.java b/src/api-impl/android/os/RemoteCallbackList.java
+index 68b2bf33..72760df4 100644
+--- a/src/api-impl/android/os/RemoteCallbackList.java
++++ b/src/api-impl/android/os/RemoteCallbackList.java
+@@ -1,12 +1,97 @@
+ package android.os;
+ 
+-public class RemoteCallbackList {
++import java.util.ArrayList;
++
++/* a plain list of local callbacks: there is no other process whose death would remove them */
++public class RemoteCallbackList<E extends IInterface> {
++	private final ArrayList<E> callbacks = new ArrayList<>();
++	private final ArrayList<Object> cookies = new ArrayList<>();
++	private Object[] broadcastCallbacks;
++	private Object[] broadcastCookies;
++	private boolean killed;
++
++	public boolean register(E callback) {
++		return register(callback, null);
++	}
++
++	public boolean register(E callback, Object cookie) {
++		synchronized (callbacks) {
++			if (killed || callback == null)
++				return false;
++			unregister(callback);
++			callbacks.add(callback);
++			cookies.add(cookie);
++			return true;
++		}
++	}
++
++	public boolean unregister(E callback) {
++		synchronized (callbacks) {
++			int index = callbacks.indexOf(callback);
++			if (index < 0)
++				return false;
++			callbacks.remove(index);
++			cookies.remove(index);
++			return true;
++		}
++	}
++
++	public void kill() {
++		synchronized (callbacks) {
++			callbacks.clear();
++			cookies.clear();
++			killed = true;
++		}
++	}
++
++	public void onCallbackDied(E callback) {}
++
++	public void onCallbackDied(E callback, Object cookie) {
++		onCallbackDied(callback);
++	}
+ 
+ 	public int beginBroadcast() {
+-		return 0;
++		synchronized (callbacks) {
++			if (broadcastCallbacks != null)
++				throw new IllegalStateException("beginBroadcast() called while already in a broadcast");
++			broadcastCallbacks = callbacks.toArray();
++			broadcastCookies = cookies.toArray();
++			return broadcastCallbacks.length;
++		}
++	}
++
++	@SuppressWarnings("unchecked")
++	public E getBroadcastItem(int index) {
++		return (E)broadcastCallbacks[index];
+ 	}
+ 
+-	public void finishBroadcast() {}
++	public Object getBroadcastCookie(int index) {
++		return broadcastCookies[index];
++	}
++
++	public void finishBroadcast() {
++		synchronized (callbacks) {
++			broadcastCallbacks = null;
++			broadcastCookies = null;
++		}
++	}
+ 
+-	public void kill() {}
++	public int getRegisteredCallbackCount() {
++		synchronized (callbacks) {
++			return callbacks.size();
++		}
++	}
++
++	@SuppressWarnings("unchecked")
++	public E getRegisteredCallbackItem(int index) {
++		synchronized (callbacks) {
++			return callbacks.get(index);
++		}
++	}
++
++	public Object getRegisteredCallbackCookie(int index) {
++		synchronized (callbacks) {
++			return cookies.get(index);
++		}
++	}
+ }
+diff --git a/src/api-impl/android/os/StrictMode.java b/src/api-impl/android/os/StrictMode.java
+index fd605a6f..c06aea5c 100644
+--- a/src/api-impl/android/os/StrictMode.java
++++ b/src/api-impl/android/os/StrictMode.java
+@@ -100,6 +100,62 @@ public final class StrictMode {
+ 	public static final class VmPolicy {
+ 		public static final VmPolicy LAX;
+ 		public static final class Builder {
++			public Builder() {}
++
++			public Builder(VmPolicy base) {}
++
++			public Builder permitUnsafeIntentLaunch() {
++				return this;
++			}
++
++			public Builder detectUnsafeIntentLaunch() {
++				return this;
++			}
++
++			public Builder detectNonSdkApiUsage() {
++				return this;
++			}
++
++			public Builder permitNonSdkApiUsage() {
++				return this;
++			}
++
++			public Builder detectCleartextNetwork() {
++				return this;
++			}
++
++			public Builder detectContentUriWithoutPermission() {
++				return this;
++			}
++
++			public Builder detectUntaggedSockets() {
++				return this;
++			}
++
++			public Builder detectCredentialProtectedWhileLocked() {
++				return this;
++			}
++
++			public Builder detectImplicitDirectBoot() {
++				return this;
++			}
++
++			public Builder detectIncorrectContextUse() {
++				return this;
++			}
++
++			public Builder setClassInstanceLimit(Class klass, int instanceLimit) {
++				return this;
++			}
++
++			public Builder penaltyDeathOnCleartextNetwork() {
++				return this;
++			}
++
++			public Builder penaltyDeathOnFileUriExposure() {
++				return this;
++			}
++
+ 			public Builder detectActivityLeaks() {
+ 				return this;
+ 			}
+diff --git a/src/api-impl/android/os/SystemProperties.java b/src/api-impl/android/os/SystemProperties.java
+index 814bdff5..79ab1d03 100644
+--- a/src/api-impl/android/os/SystemProperties.java
++++ b/src/api-impl/android/os/SystemProperties.java
+@@ -13,6 +13,12 @@ public class SystemProperties {
+ 		properties.put("ro.product.brand", "google");
+ 		properties.put("ro.build.tags", "release-keys");
+ 		properties.put("ro.build.type", "user");
++		// a launcher can describe the machine it runs on instead of a made-up phone
++		putFromEnv("ro.product.manufacturer", "ATL_DEVICE_MANUFACTURER");
++		putFromEnv("ro.product.model", "ATL_DEVICE_MODEL");
++		putFromEnv("ro.product.brand", "ATL_DEVICE_BRAND");
++		putFromEnv("ro.product.device", "ATL_DEVICE_NAME");
++		putFromEnv("ro.product.name", "ATL_DEVICE_NAME");
+ 		// TODO how to actually get the system's supported abis?
+ 		if (System.getProperty("os.arch").equals("x86_64")) {
+ 			properties.put("ro.product.cpu.abi", "x86_64");
+@@ -27,6 +33,12 @@ public class SystemProperties {
+ 		}
+ 	}
+ 
++	private static void putFromEnv(String prop, String variable) {
++		String value = System.getenv(variable);
++		if (value != null && !value.isEmpty())
++			properties.put(prop, value);
++	}
++
+ 	public static String get(String prop) {
+ 		android.util.Log.i("SystemProperties", "Grabbing String prop " + prop);
+ 		return properties.getProperty(prop);
+diff --git a/src/api-impl/android/os/Trace.java b/src/api-impl/android/os/Trace.java
+index 5db88907..c7c1c447 100644
+--- a/src/api-impl/android/os/Trace.java
++++ b/src/api-impl/android/os/Trace.java
+@@ -330,4 +330,16 @@ public final class Trace {
+ 	public static boolean isEnabled() {
+ 		return isTagEnabled(TRACE_TAG_APP);
+ 	}
++
++	public static void beginAsyncSection(String methodName, int cookie) {
++		asyncTraceBegin(TRACE_TAG_APP, methodName, cookie);
++	}
++
++	public static void endAsyncSection(String methodName, int cookie) {
++		asyncTraceEnd(TRACE_TAG_APP, methodName, cookie);
++	}
++
++	public static void setCounter(String counterName, long counterValue) {
++		traceCounter(TRACE_TAG_APP, counterName, (int)counterValue);
++	}
+ }
+diff --git a/src/api-impl/android/os/UserHandle.java b/src/api-impl/android/os/UserHandle.java
+index a3c69438..e1f9c88b 100644
+--- a/src/api-impl/android/os/UserHandle.java
++++ b/src/api-impl/android/os/UserHandle.java
+@@ -232,4 +232,12 @@ public final class UserHandle {
+ 	public int describeContents() {
+ 		return 0;
+ 	}
++
++	public static UserHandle of(int userId) {
++		return new UserHandle(userId);
++	}
++
++	public static UserHandle getUserHandleForUid(int uid) {
++		return new UserHandle(uid / PER_USER_RANGE);
++	}
+ }
+diff --git a/src/api-impl/android/os/UserManager.java b/src/api-impl/android/os/UserManager.java
+index f45ca945..613f7bb6 100644
+--- a/src/api-impl/android/os/UserManager.java
++++ b/src/api-impl/android/os/UserManager.java
+@@ -11,4 +11,52 @@ public class UserManager {
+ 	public long getSerialNumberForUser(UserHandle user) {
+ 		return user.getIdentifier();
+ 	}
++
++	public Bundle getApplicationRestrictions(String packageName) {
++		return new Bundle();
++	}
++
++	public Bundle getUserRestrictions() {
++		return new Bundle();
++	}
++
++	public boolean hasUserRestriction(String restrictionKey) {
++		return false;
++	}
++
++	public boolean isUserRunning(UserHandle user) {
++		return true;
++	}
++
++	public boolean isUserUnlocked(UserHandle user) {
++		return true;
++	}
++
++	public boolean isManagedProfile() {
++		return false;
++	}
++
++	public boolean isDemoUser() {
++		return false;
++	}
++
++	public boolean isUserAGoat() {
++		return false;
++	}
++
++	public boolean isSystemUser() {
++		return true;
++	}
++
++	public String getUserName() {
++		return System.getProperty("user.name", "");
++	}
++
++	public int getUserCount() {
++		return 1;
++	}
++
++	public java.util.List<UserHandle> getUserProfiles() {
++		return java.util.Collections.singletonList(new UserHandle(0));
++	}
+ }
+diff --git a/src/api-impl/android/os/VibrationEffect.java b/src/api-impl/android/os/VibrationEffect.java
+index 116f7340..7c0b0cfc 100644
+--- a/src/api-impl/android/os/VibrationEffect.java
++++ b/src/api-impl/android/os/VibrationEffect.java
+@@ -1,12 +1,68 @@
+ package android.os;
+ 
+ public class VibrationEffect {
++	public static final int DEFAULT_AMPLITUDE = -1;
++	public static final int EFFECT_CLICK = 0;
++	public static final int EFFECT_DOUBLE_CLICK = 1;
++	public static final int EFFECT_TICK = 2;
++	public static final int EFFECT_HEAVY_CLICK = 5;
++
++	/* off/on durations as Vibrator.vibrate(long[], int) takes them */
++	final long[] pattern;
++	final int repeat;
++
++	private VibrationEffect(long[] pattern, int repeat) {
++		this.pattern = pattern;
++		this.repeat = repeat;
++	}
+ 
+ 	public static VibrationEffect createOneShot(long milliseconds, int amplitude) {
+-		return new VibrationEffect();
++		if (milliseconds <= 0)
++			throw new IllegalArgumentException("timing must be positive");
++		return new VibrationEffect(new long[] {0, amplitude == 0 ? 0 : milliseconds}, -1);
++	}
++
++	public static VibrationEffect createWaveform(long[] timings, int repeat) {
++		if (repeat < -1 || repeat >= timings.length)
++			throw new IllegalArgumentException("repeat index out of range");
++		return new VibrationEffect(timings.clone(), repeat);
++	}
++
++	public static VibrationEffect createWaveform(long[] timings, int[] amplitudes, int repeat) {
++		if (timings.length != amplitudes.length)
++			throw new IllegalArgumentException("timings and amplitudes differ in length");
++		if (repeat < -1 || repeat >= timings.length)
++			throw new IllegalArgumentException("repeat index out of range");
++		// a zero amplitude segment is a pause: merge segments into the off/on runs Vibrator plays
++		java.util.ArrayList<Long> runs = new java.util.ArrayList<>();
++		int[] runOfSegment = new int[timings.length];
++		boolean on = false;
++		long length = 0;
++		for (int i = 0; i < timings.length; i++) {
++			boolean segmentOn = amplitudes[i] != 0;
++			if (segmentOn != on) {
++				runs.add(length);
++				length = 0;
++				on = segmentOn;
++			}
++			length += timings[i];
++			runOfSegment[i] = runs.size();
++		}
++		runs.add(length);
++		long[] pattern = new long[runs.size()];
++		for (int i = 0; i < pattern.length; i++)
++			pattern[i] = runs.get(i);
++		return new VibrationEffect(pattern, repeat == -1 ? -1 : runOfSegment[repeat]);
++	}
++
++	public static VibrationEffect createPredefined(int effectId) {
++		long duration = effectId == EFFECT_TICK ? 10 : effectId == EFFECT_HEAVY_CLICK ? 40 : 20;
++		if (effectId == EFFECT_DOUBLE_CLICK)
++			return new VibrationEffect(new long[] {0, duration, 80, duration}, -1);
++		return new VibrationEffect(new long[] {0, duration}, -1);
+ 	}
+ 
+-	public static VibrationEffect createWaveform(long[] pattern, int repeat) {
+-		return new VibrationEffect();
++	public int describeContents() {
++		return 0;
+ 	}
+ }
+diff --git a/src/api-impl/android/os/Vibrator.java b/src/api-impl/android/os/Vibrator.java
+index f0588f93..7f475ef3 100644
+--- a/src/api-impl/android/os/Vibrator.java
++++ b/src/api-impl/android/os/Vibrator.java
+@@ -51,4 +51,33 @@ public class Vibrator {
+ 
+ 	private native void native_vibrate(int fd, long millis);
+ 	private native int native_constructor();
++
++	public void vibrate(VibrationEffect effect) {
++		if (effect.pattern.length == 2 && effect.repeat == -1)
++			vibrate(effect.pattern[1]);
++		else
++			vibrate(effect.pattern, effect.repeat);
++	}
++
++	public void vibrate(VibrationEffect effect, android.media.AudioAttributes attributes) {
++		vibrate(effect);
++	}
++
++	public boolean hasAmplitudeControl() {
++		return false;
++	}
++
++	public int getId() {
++		return 1;
++	}
++
++	public boolean areAllEffectsSupported(int... effectIds) {
++		return true;
++	}
++
++	public int[] areEffectsSupported(int... effectIds) {
++		int[] supported = new int[effectIds.length];
++		java.util.Arrays.fill(supported, 1); // VIBRATION_EFFECT_SUPPORT_YES
++		return supported;
++	}
+ }
+diff --git a/src/api-impl/android/telephony/TelephonyManager.java b/src/api-impl/android/telephony/TelephonyManager.java
+index 6c3b405d..5af1f754 100644
+--- a/src/api-impl/android/telephony/TelephonyManager.java
++++ b/src/api-impl/android/telephony/TelephonyManager.java
+@@ -69,4 +69,47 @@ public class TelephonyManager {
+ 	public String getDeviceId() {
+ 		return "";
+ 	}
++
++	public static final int DATA_DISCONNECTED = 0;
++	public static final int NETWORK_TYPE_UNKNOWN = 0;
++
++	public int getDataNetworkType() {
++		return NETWORK_TYPE_UNKNOWN;
++	}
++
++	public int getVoiceNetworkType() {
++		return NETWORK_TYPE_UNKNOWN;
++	}
++
++	public int getDataState() {
++		return DATA_DISCONNECTED;
++	}
++
++	public boolean isDataEnabled() {
++		return false;
++	}
++
++	public boolean isVoiceCapable() {
++		return false;
++	}
++
++	public boolean isSmsCapable() {
++		return false;
++	}
++
++	public boolean hasCarrierPrivileges() {
++		return false;
++	}
++
++	public int getPhoneCount() {
++		return 0;
++	}
++
++	public int getActiveModemCount() {
++		return 0;
++	}
++
++	public TelephonyManager createForSubscriptionId(int subId) {
++		return this;
++	}
+ }
+diff --git a/src/api-impl/android/text/TextUtils.java b/src/api-impl/android/text/TextUtils.java
+index 70f2b69c..a0e5f987 100644
+--- a/src/api-impl/android/text/TextUtils.java
++++ b/src/api-impl/android/text/TextUtils.java
+@@ -453,4 +453,52 @@ public class TextUtils {
+ 			throw new UnsupportedOperationException();
+ 		}
+ 	}
++
++	public static final android.os.Parcelable.Creator<CharSequence> CHAR_SEQUENCE_CREATOR = new android.os.Parcelable.Creator<CharSequence>() {
++		public CharSequence createFromParcel(android.os.Parcel in) {
++			return in.readString();
++		}
++
++		public CharSequence[] newArray(int size) {
++			return new CharSequence[size];
++		}
++	};
++
++	public static void writeToParcel(CharSequence cs, android.os.Parcel p, int parcelableFlags) {
++		p.writeString(cs != null ? cs.toString() : null);
++	}
++
++	public static int getOffsetBefore(CharSequence text, int offset) {
++		if (offset <= 0)
++			return 0;
++		if (offset > text.length())
++			return text.length();
++		char c = text.charAt(offset - 1);
++		if (Character.isLowSurrogate(c) && offset >= 2 && Character.isHighSurrogate(text.charAt(offset - 2)))
++			return offset - 2;
++		return offset - 1;
++	}
++
++	public static int getOffsetAfter(CharSequence text, int offset) {
++		int len = text.length();
++		if (offset >= len)
++			return len;
++		if (offset < 0)
++			return 0;
++		char c = text.charAt(offset);
++		if (Character.isHighSurrogate(c) && offset + 1 < len && Character.isLowSurrogate(text.charAt(offset + 1)))
++			return offset + 2;
++		return offset + 1;
++	}
++
++	public static void copySpansFrom(Spanned source, int start, int end, Class kind, Spannable dest, int destoff) {
++		if (kind == null)
++			kind = Object.class;
++		Object[] spans = source.getSpans(start, end, kind);
++		for (Object span : spans) {
++			int st = Math.max(source.getSpanStart(span), start);
++			int en = Math.min(source.getSpanEnd(span), end);
++			dest.setSpan(span, st - start + destoff, en - start + destoff, source.getSpanFlags(span));
++		}
++	}
+ }
+diff --git a/src/api-impl/android/util/Range.java b/src/api-impl/android/util/Range.java
+new file mode 100644
+index 00000000..70917db1
+--- /dev/null
++++ b/src/api-impl/android/util/Range.java
+@@ -0,0 +1,81 @@
++package android.util;
++
++public final class Range<T extends Comparable<? super T>> {
++	private final T lower;
++	private final T upper;
++
++	public Range(T lower, T upper) {
++		if (lower == null || upper == null)
++			throw new NullPointerException("range bounds must not be null");
++		if (lower.compareTo(upper) > 0)
++			throw new IllegalArgumentException("lower must be less than or equal to upper");
++		this.lower = lower;
++		this.upper = upper;
++	}
++
++	public static <T extends Comparable<? super T>> Range<T> create(T lower, T upper) {
++		return new Range<T>(lower, upper);
++	}
++
++	public T getLower() {
++		return lower;
++	}
++
++	public T getUpper() {
++		return upper;
++	}
++
++	public boolean contains(T value) {
++		return value.compareTo(lower) >= 0 && value.compareTo(upper) <= 0;
++	}
++
++	public boolean contains(Range<T> range) {
++		return range.lower.compareTo(lower) >= 0 && range.upper.compareTo(upper) <= 0;
++	}
++
++	public T clamp(T value) {
++		if (value.compareTo(lower) < 0)
++			return lower;
++		if (value.compareTo(upper) > 0)
++			return upper;
++		return value;
++	}
++
++	public Range<T> intersect(Range<T> range) {
++		T newLower = lower.compareTo(range.lower) >= 0 ? lower : range.lower;
++		T newUpper = upper.compareTo(range.upper) <= 0 ? upper : range.upper;
++		return new Range<T>(newLower, newUpper);
++	}
++
++	public Range<T> intersect(T lower, T upper) {
++		return intersect(new Range<T>(lower, upper));
++	}
++
++	public Range<T> extend(Range<T> range) {
++		T newLower = lower.compareTo(range.lower) <= 0 ? lower : range.lower;
++		T newUpper = upper.compareTo(range.upper) >= 0 ? upper : range.upper;
++		return new Range<T>(newLower, newUpper);
++	}
++
++	public Range<T> extend(T value) {
++		return extend(new Range<T>(value, value));
++	}
++
++	@Override
++	public boolean equals(Object other) {
++		if (!(other instanceof Range))
++			return false;
++		Range<?> o = (Range<?>)other;
++		return lower.equals(o.lower) && upper.equals(o.upper);
++	}
++
++	@Override
++	public int hashCode() {
++		return lower.hashCode() * 31 + upper.hashCode();
++	}
++
++	@Override
++	public String toString() {
++		return "[" + lower + ", " + upper + "]";
++	}
++}
+diff --git a/src/api-impl/android/util/SparseArray.java b/src/api-impl/android/util/SparseArray.java
+index cc418a22..51b3c952 100644
+--- a/src/api-impl/android/util/SparseArray.java
++++ b/src/api-impl/android/util/SparseArray.java
+@@ -420,4 +420,22 @@ public class SparseArray<E> implements Cloneable {
+ 		buffer.append('}');
+ 		return buffer.toString();
+ 	}
++
++	public boolean contains(int key) {
++		return indexOfKey(key) >= 0;
++	}
++
++	public void set(int key, E value) {
++		put(key, value);
++	}
++
++	public boolean contentEquals(SparseArray<?> other) {
++		if (other == null || size() != other.size())
++			return false;
++		for (int i = 0; i < size(); i++) {
++			if (keyAt(i) != other.keyAt(i) || !java.util.Objects.equals(valueAt(i), other.valueAt(i)))
++				return false;
++		}
++		return true;
++	}
+ }
+diff --git a/src/api-impl/android/view/AbsSavedState.java b/src/api-impl/android/view/AbsSavedState.java
+index b9ef9f98..38f4f103 100644
+--- a/src/api-impl/android/view/AbsSavedState.java
++++ b/src/api-impl/android/view/AbsSavedState.java
+@@ -1,4 +1,49 @@
+ package android.view;
+ 
+-public class AbsSavedState {
++import android.os.Parcel;
++import android.os.Parcelable;
++
++public abstract class AbsSavedState implements Parcelable {
++	public static final AbsSavedState EMPTY_STATE = new AbsSavedState() {};
++
++	private final Parcelable superState;
++
++	private AbsSavedState() {
++		superState = null;
++	}
++
++	protected AbsSavedState(Parcelable superState) {
++		if (superState == null)
++			throw new IllegalArgumentException("superState must not be null");
++		this.superState = superState != EMPTY_STATE ? superState : null;
++	}
++
++	protected AbsSavedState(Parcel source) {
++		this(source, null);
++	}
++
++	protected AbsSavedState(Parcel source, ClassLoader loader) {
++		superState = null;
++	}
++
++	public final Parcelable getSuperState() {
++		return superState != null ? superState : EMPTY_STATE;
++	}
++
++	@Override
++	public void writeToParcel(Parcel dest, int flags) {}
++
++	public static final Parcelable.Creator<AbsSavedState> CREATOR = new Parcelable.ClassLoaderCreator<AbsSavedState>() {
++		public AbsSavedState createFromParcel(Parcel in, ClassLoader loader) {
++			return EMPTY_STATE;
++		}
++
++		public AbsSavedState createFromParcel(Parcel in) {
++			return EMPTY_STATE;
++		}
++
++		public AbsSavedState[] newArray(int size) {
++			return new AbsSavedState[size];
++		}
++	};
+ }
+diff --git a/src/api-impl/android/view/DragEvent.java b/src/api-impl/android/view/DragEvent.java
+new file mode 100644
+index 00000000..115d4b01
+--- /dev/null
++++ b/src/api-impl/android/view/DragEvent.java
+@@ -0,0 +1,44 @@
++package android.view;
++
++import android.content.ClipData;
++import android.content.ClipDescription;
++
++public class DragEvent {
++	public static final int ACTION_DRAG_STARTED = 1;
++	public static final int ACTION_DRAG_LOCATION = 2;
++	public static final int ACTION_DROP = 3;
++	public static final int ACTION_DRAG_ENDED = 4;
++	public static final int ACTION_DRAG_ENTERED = 5;
++	public static final int ACTION_DRAG_EXITED = 6;
++
++	private int action;
++	private float x, y;
++
++	public int getAction() {
++		return action;
++	}
++
++	public float getX() {
++		return x;
++	}
++
++	public float getY() {
++		return y;
++	}
++
++	public ClipData getClipData() {
++		return null;
++	}
++
++	public ClipDescription getClipDescription() {
++		return null;
++	}
++
++	public Object getLocalState() {
++		return null;
++	}
++
++	public boolean getResult() {
++		return false;
++	}
++}
+diff --git a/src/api-impl/android/view/SearchEvent.java b/src/api-impl/android/view/SearchEvent.java
+new file mode 100644
+index 00000000..ef5fe7c5
+--- /dev/null
++++ b/src/api-impl/android/view/SearchEvent.java
+@@ -0,0 +1,13 @@
++package android.view;
++
++public class SearchEvent {
++	private final InputDevice inputDevice;
++
++	public SearchEvent(InputDevice inputDevice) {
++		this.inputDevice = inputDevice;
++	}
++
++	public InputDevice getInputDevice() {
++		return inputDevice;
++	}
++}
+diff --git a/src/api-impl/android/view/ViewGroup.java b/src/api-impl/android/view/ViewGroup.java
+index 7d41239f..a235b952 100644
+--- a/src/api-impl/android/view/ViewGroup.java
++++ b/src/api-impl/android/view/ViewGroup.java
+@@ -729,4 +729,68 @@ public class ViewGroup extends View implements ViewParent, ViewManager {
+ 	public void scheduleLayoutAnimation() {}
+ 
+ 	public boolean addStatesFromChildren() { return false; }
++
++	public void removeViews(int start, int count) {
++		for (int i = start + count - 1; i >= start; i--)
++			removeViewAt(i);
++	}
++
++	public void removeViewsInLayout(int start, int count) {
++		removeViews(start, count);
++	}
++
++	protected int getChildDrawingOrder(int childCount, int drawingPosition) {
++		return drawingPosition;
++	}
++
++	public final int getChildDrawingOrder(int drawingPosition) {
++		return getChildDrawingOrder(getChildCount(), drawingPosition);
++	}
++
++	public void addFocusables(java.util.ArrayList<View> views, int direction, int focusableMode) {
++		for (int i = 0; i < getChildCount(); i++)
++			getChildAt(i).addFocusables(views, direction, focusableMode);
++	}
++
++	public View focusSearch(View focused, int direction) {
++		return null;
++	}
++
++	public ActionMode startActionModeForChild(View originalView, ActionMode.Callback callback) {
++		return null;
++	}
++
++	public ActionMode startActionModeForChild(View originalView, ActionMode.Callback callback, int type) {
++		return null;
++	}
++
++	private boolean layoutSuppressed;
++
++	public void suppressLayout(boolean suppress) {
++		layoutSuppressed = suppress;
++	}
++
++	public boolean isLayoutSuppressed() {
++		return layoutSuppressed;
++	}
++
++	protected void dispatchFreezeSelfOnly(android.util.SparseArray<android.os.Parcelable> container) {}
++
++	protected void dispatchThawSelfOnly(android.util.SparseArray<android.os.Parcelable> container) {}
++
++	protected boolean onRequestFocusInDescendants(int direction, android.graphics.Rect previouslyFocusedRect) {
++		return false;
++	}
++
++	public boolean requestChildRectangleOnScreen(View child, android.graphics.Rect rectangle, boolean immediate) {
++		return false;
++	}
++
++	protected void setChildrenDrawingCacheEnabled(boolean enabled) {}
++
++	public CharSequence getAccessibilityClassName() {
++		return ViewGroup.class.getName();
++	}
++
++	public void setHandwritingBoundsOffsets(float offsetLeft, float offsetTop, float offsetRight, float offsetBottom) {}
+ }
+diff --git a/src/api-impl/android/view/WindowManager.java b/src/api-impl/android/view/WindowManager.java
+index 737897e8..33222289 100644
+--- a/src/api-impl/android/view/WindowManager.java
++++ b/src/api-impl/android/view/WindowManager.java
+@@ -44,5 +44,53 @@ public interface WindowManager {
+ 		public LayoutParams() {}
+ 
+ 		public void setTitle(CharSequence title) {}
++
++		public float dimAmount = 1.0f;
++		public float buttonBrightness = -1;
++		public int gravity;
++		public float horizontalMargin;
++		public float verticalMargin;
++		public float horizontalWeight;
++		public float verticalWeight;
++		public int systemUiVisibility;
++		public int screenOrientation = -1; // SCREEN_ORIENTATION_UNSPECIFIED
++		public float preferredRefreshRate;
++		public int preferredDisplayModeId;
++
++		public LayoutParams(int w, int h, int x, int y, int type, int flags, int format) {
++			this(w, h, type, flags, format);
++			this.x = x;
++			this.y = y;
++		}
++
++		public LayoutParams(int type, int flags) {
++			this(type);
++			this.flags = flags;
++		}
++
++		public LayoutParams(int type, int flags, int format) {
++			this(type);
++			this.flags = flags;
++			this.format = format;
++		}
++
++		public CharSequence getTitle() {
++			return "";
++		}
++
++		public void setFitInsetsTypes(int types) {}
++
++		public void setFitInsetsSides(int sides) {}
++	}
++
++	public default WindowMetrics getCurrentWindowMetrics() {
++		Display display = getDefaultDisplay();
++		android.util.DisplayMetrics metrics = new android.util.DisplayMetrics();
++		display.getMetrics(metrics);
++		return new WindowMetrics(new android.graphics.Rect(0, 0, metrics.widthPixels, metrics.heightPixels), null);
++	}
++
++	public default WindowMetrics getMaximumWindowMetrics() {
++		return getCurrentWindowMetrics();
+ 	}
+ }
+diff --git a/src/api-impl/android/view/WindowMetrics.java b/src/api-impl/android/view/WindowMetrics.java
+new file mode 100644
+index 00000000..bcdc7475
+--- /dev/null
++++ b/src/api-impl/android/view/WindowMetrics.java
+@@ -0,0 +1,29 @@
++package android.view;
++
++import android.graphics.Rect;
++
++public final class WindowMetrics {
++	private final Rect bounds;
++	private final WindowInsets insets;
++
++	public WindowMetrics(Rect bounds, WindowInsets windowInsets) {
++		this.bounds = bounds;
++		this.insets = windowInsets;
++	}
++
++	public WindowMetrics(Rect bounds, WindowInsets windowInsets, float density) {
++		this(bounds, windowInsets);
++	}
++
++	public Rect getBounds() {
++		return bounds;
++	}
++
++	public WindowInsets getWindowInsets() {
++		return insets;
++	}
++
++	public float getDensity() {
++		return android.content.res.Resources.getSystem().getDisplayMetrics().density;
++	}
++}
+diff --git a/src/api-impl/android/view/accessibility/AccessibilityEvent.java b/src/api-impl/android/view/accessibility/AccessibilityEvent.java
+new file mode 100644
+index 00000000..d5390ea0
+--- /dev/null
++++ b/src/api-impl/android/view/accessibility/AccessibilityEvent.java
+@@ -0,0 +1,116 @@
++package android.view.accessibility;
++
++public final class AccessibilityEvent extends AccessibilityRecord {
++	public static final int TYPE_VIEW_CLICKED = 0x00000001;
++	public static final int TYPE_VIEW_LONG_CLICKED = 0x00000002;
++	public static final int TYPE_VIEW_SELECTED = 0x00000004;
++	public static final int TYPE_VIEW_FOCUSED = 0x00000008;
++	public static final int TYPE_VIEW_TEXT_CHANGED = 0x00000010;
++	public static final int TYPE_WINDOW_STATE_CHANGED = 0x00000020;
++	public static final int TYPE_NOTIFICATION_STATE_CHANGED = 0x00000040;
++	public static final int TYPE_VIEW_HOVER_ENTER = 0x00000080;
++	public static final int TYPE_VIEW_HOVER_EXIT = 0x00000100;
++	public static final int TYPE_VIEW_SCROLLED = 0x00001000;
++	public static final int TYPE_VIEW_TEXT_SELECTION_CHANGED = 0x00002000;
++	public static final int TYPE_ANNOUNCEMENT = 0x00004000;
++	public static final int TYPE_VIEW_ACCESSIBILITY_FOCUSED = 0x00008000;
++	public static final int TYPE_WINDOW_CONTENT_CHANGED = 0x00000800;
++	public static final int TYPES_ALL_MASK = 0xFFFFFFFF;
++	public static final int CONTENT_CHANGE_TYPE_UNDEFINED = 0;
++	public static final int CONTENT_CHANGE_TYPE_SUBTREE = 1;
++	public static final int CONTENT_CHANGE_TYPE_TEXT = 2;
++
++	private int eventType;
++	private long eventTime;
++	private CharSequence packageName;
++	private int contentChangeTypes;
++	private int action;
++	private int movementGranularity;
++
++	public AccessibilityEvent() {}
++
++	public AccessibilityEvent(int eventType) {
++		this.eventType = eventType;
++	}
++
++	public AccessibilityEvent(AccessibilityEvent event) {
++		super(event);
++		eventType = event.eventType;
++		eventTime = event.eventTime;
++		packageName = event.packageName;
++	}
++
++	public static AccessibilityEvent obtain(int eventType) {
++		return new AccessibilityEvent(eventType);
++	}
++
++	public static AccessibilityEvent obtain(AccessibilityEvent event) {
++		return new AccessibilityEvent(event);
++	}
++
++	public static AccessibilityEvent obtain() {
++		return new AccessibilityEvent();
++	}
++
++	public int getEventType() {
++		return eventType;
++	}
++
++	public void setEventType(int eventType) {
++		this.eventType = eventType;
++	}
++
++	public long getEventTime() {
++		return eventTime;
++	}
++
++	public void setEventTime(long eventTime) {
++		this.eventTime = eventTime;
++	}
++
++	public CharSequence getPackageName() {
++		return packageName;
++	}
++
++	public void setPackageName(CharSequence packageName) {
++		this.packageName = packageName;
++	}
++
++	public int getContentChangeTypes() {
++		return contentChangeTypes;
++	}
++
++	public void setContentChangeTypes(int changeTypes) {
++		contentChangeTypes = changeTypes;
++	}
++
++	public int getAction() {
++		return action;
++	}
++
++	public void setAction(int action) {
++		this.action = action;
++	}
++
++	public int getMovementGranularity() {
++		return movementGranularity;
++	}
++
++	public void setMovementGranularity(int granularity) {
++		movementGranularity = granularity;
++	}
++
++	public int getRecordCount() {
++		return 0;
++	}
++
++	public AccessibilityRecord getRecord(int index) {
++		throw new IndexOutOfBoundsException();
++	}
++
++	public void appendRecord(AccessibilityRecord record) {}
++
++	public static String eventTypeToString(int eventType) {
++		return Integer.toHexString(eventType);
++	}
++}
+diff --git a/src/api-impl/android/view/accessibility/AccessibilityRecord.java b/src/api-impl/android/view/accessibility/AccessibilityRecord.java
+new file mode 100644
+index 00000000..3c4a4932
+--- /dev/null
++++ b/src/api-impl/android/view/accessibility/AccessibilityRecord.java
+@@ -0,0 +1,205 @@
++package android.view.accessibility;
++
++import android.os.Parcelable;
++import android.view.View;
++import java.util.ArrayList;
++import java.util.List;
++
++public class AccessibilityRecord {
++	private final List<CharSequence> text = new ArrayList<>();
++	private CharSequence className;
++	private CharSequence contentDescription;
++	private CharSequence beforeText;
++	private Parcelable parcelableData;
++	private boolean checked, enabled = true, password, fullScreen, scrollable;
++	private int itemCount = -1, currentItemIndex = -1, fromIndex = -1, toIndex = -1;
++	private int scrollX, scrollY, maxScrollX, maxScrollY;
++	private int addedCount = -1, removedCount = -1;
++	private int windowId = -1;
++
++	public AccessibilityRecord() {}
++
++	public AccessibilityRecord(AccessibilityRecord record) {
++		text.addAll(record.text);
++		className = record.className;
++		contentDescription = record.contentDescription;
++	}
++
++	public static AccessibilityRecord obtain() {
++		return new AccessibilityRecord();
++	}
++
++	public static AccessibilityRecord obtain(AccessibilityRecord record) {
++		return new AccessibilityRecord(record);
++	}
++
++	public void recycle() {}
++
++	public void setSource(View source) {}
++
++	public void setSource(View root, int virtualDescendantId) {}
++
++	public AccessibilityNodeInfo getSource() {
++		return null;
++	}
++
++	public int getWindowId() {
++		return windowId;
++	}
++
++	public List<CharSequence> getText() {
++		return text;
++	}
++
++	public CharSequence getClassName() {
++		return className;
++	}
++
++	public void setClassName(CharSequence className) {
++		this.className = className;
++	}
++
++	public CharSequence getContentDescription() {
++		return contentDescription;
++	}
++
++	public void setContentDescription(CharSequence contentDescription) {
++		this.contentDescription = contentDescription;
++	}
++
++	public CharSequence getBeforeText() {
++		return beforeText;
++	}
++
++	public void setBeforeText(CharSequence beforeText) {
++		this.beforeText = beforeText;
++	}
++
++	public Parcelable getParcelableData() {
++		return parcelableData;
++	}
++
++	public void setParcelableData(Parcelable parcelableData) {
++		this.parcelableData = parcelableData;
++	}
++
++	public boolean isChecked() {
++		return checked;
++	}
++
++	public void setChecked(boolean checked) {
++		this.checked = checked;
++	}
++
++	public boolean isEnabled() {
++		return enabled;
++	}
++
++	public void setEnabled(boolean enabled) {
++		this.enabled = enabled;
++	}
++
++	public boolean isPassword() {
++		return password;
++	}
++
++	public void setPassword(boolean password) {
++		this.password = password;
++	}
++
++	public boolean isFullScreen() {
++		return fullScreen;
++	}
++
++	public void setFullScreen(boolean fullScreen) {
++		this.fullScreen = fullScreen;
++	}
++
++	public boolean isScrollable() {
++		return scrollable;
++	}
++
++	public void setScrollable(boolean scrollable) {
++		this.scrollable = scrollable;
++	}
++
++	public int getItemCount() {
++		return itemCount;
++	}
++
++	public void setItemCount(int itemCount) {
++		this.itemCount = itemCount;
++	}
++
++	public int getCurrentItemIndex() {
++		return currentItemIndex;
++	}
++
++	public void setCurrentItemIndex(int currentItemIndex) {
++		this.currentItemIndex = currentItemIndex;
++	}
++
++	public int getFromIndex() {
++		return fromIndex;
++	}
++
++	public void setFromIndex(int fromIndex) {
++		this.fromIndex = fromIndex;
++	}
++
++	public int getToIndex() {
++		return toIndex;
++	}
++
++	public void setToIndex(int toIndex) {
++		this.toIndex = toIndex;
++	}
++
++	public int getScrollX() {
++		return scrollX;
++	}
++
++	public void setScrollX(int scrollX) {
++		this.scrollX = scrollX;
++	}
++
++	public int getScrollY() {
++		return scrollY;
++	}
++
++	public void setScrollY(int scrollY) {
++		this.scrollY = scrollY;
++	}
++
++	public int getMaxScrollX() {
++		return maxScrollX;
++	}
++
++	public void setMaxScrollX(int maxScrollX) {
++		this.maxScrollX = maxScrollX;
++	}
++
++	public int getMaxScrollY() {
++		return maxScrollY;
++	}
++
++	public void setMaxScrollY(int maxScrollY) {
++		this.maxScrollY = maxScrollY;
++	}
++
++	public int getAddedCount() {
++		return addedCount;
++	}
++
++	public void setAddedCount(int addedCount) {
++		this.addedCount = addedCount;
++	}
++
++	public int getRemovedCount() {
++		return removedCount;
++	}
++
++	public void setRemovedCount(int removedCount) {
++		this.removedCount = removedCount;
++	}
++}
+diff --git a/src/api-impl/android/view/inputmethod/InputMethodManager.java b/src/api-impl/android/view/inputmethod/InputMethodManager.java
+index 085ff966..046d15f8 100644
+--- a/src/api-impl/android/view/inputmethod/InputMethodManager.java
++++ b/src/api-impl/android/view/inputmethod/InputMethodManager.java
+@@ -56,4 +56,18 @@ public class InputMethodManager {
+ 	private static native long nativeInit();
+ 	private native boolean nativeShowSoftInput(long im_context, long widget, InputConnection ic, int inputType);
+ 	private native void nativeHideSoftInput(long im_context);
++
++	public boolean isAcceptingText() {
++		return false;
++	}
++
++	public boolean isActive() {
++		return false;
++	}
++
++	public void toggleSoftInput(int showFlags, int hideFlags) {}
++
++	public boolean isInputMethodSuppressingSpellChecker() {
++		return false;
++	}
+ }
+diff --git a/src/api-impl/android/webkit/ConsoleMessage.java b/src/api-impl/android/webkit/ConsoleMessage.java
+new file mode 100644
+index 00000000..7931690e
+--- /dev/null
++++ b/src/api-impl/android/webkit/ConsoleMessage.java
+@@ -0,0 +1,39 @@
++package android.webkit;
++
++public class ConsoleMessage {
++	public enum MessageLevel {
++		TIP,
++		LOG,
++		WARNING,
++		ERROR,
++		DEBUG
++	}
++
++	private final MessageLevel level;
++	private final String message;
++	private final String sourceId;
++	private final int lineNumber;
++
++	public ConsoleMessage(String message, String sourceId, int lineNumber, MessageLevel msgLevel) {
++		this.message = message;
++		this.sourceId = sourceId;
++		this.lineNumber = lineNumber;
++		this.level = msgLevel;
++	}
++
++	public MessageLevel messageLevel() {
++		return level;
++	}
++
++	public String message() {
++		return message;
++	}
++
++	public String sourceId() {
++		return sourceId;
++	}
++
++	public int lineNumber() {
++		return lineNumber;
++	}
++}
+diff --git a/src/api-impl/android/webkit/GeolocationPermissions.java b/src/api-impl/android/webkit/GeolocationPermissions.java
+new file mode 100644
+index 00000000..bead4f87
+--- /dev/null
++++ b/src/api-impl/android/webkit/GeolocationPermissions.java
+@@ -0,0 +1,19 @@
++package android.webkit;
++
++public class GeolocationPermissions {
++	public interface Callback {
++		void invoke(String origin, boolean allow, boolean retain);
++	}
++
++	private static final GeolocationPermissions instance = new GeolocationPermissions();
++
++	public static GeolocationPermissions getInstance() {
++		return instance;
++	}
++
++	public void allow(String origin) {}
++
++	public void clear(String origin) {}
++
++	public void clearAll() {}
++}
+diff --git a/src/api-impl/android/webkit/HttpAuthHandler.java b/src/api-impl/android/webkit/HttpAuthHandler.java
+new file mode 100644
+index 00000000..f103cef2
+--- /dev/null
++++ b/src/api-impl/android/webkit/HttpAuthHandler.java
+@@ -0,0 +1,13 @@
++package android.webkit;
++
++import android.os.Handler;
++
++public class HttpAuthHandler extends Handler {
++	public boolean useHttpAuthUsernamePassword() {
++		return false;
++	}
++
++	public void cancel() {}
++
++	public void proceed(String username, String password) {}
++}
+diff --git a/src/api-impl/android/webkit/JsPromptResult.java b/src/api-impl/android/webkit/JsPromptResult.java
+new file mode 100644
+index 00000000..25b8eb8b
+--- /dev/null
++++ b/src/api-impl/android/webkit/JsPromptResult.java
+@@ -0,0 +1,18 @@
++package android.webkit;
++
++public class JsPromptResult extends JsResult {
++	private String stringResult;
++
++	public JsPromptResult(ResultReceiver receiver) {
++		super(receiver);
++	}
++
++	public void confirm(String result) {
++		stringResult = result;
++		confirm();
++	}
++
++	public String getStringResult() {
++		return stringResult;
++	}
++}
+diff --git a/src/api-impl/android/webkit/JsResult.java b/src/api-impl/android/webkit/JsResult.java
+new file mode 100644
+index 00000000..64099c19
+--- /dev/null
++++ b/src/api-impl/android/webkit/JsResult.java
+@@ -0,0 +1,30 @@
++package android.webkit;
++
++public class JsResult {
++	public interface ResultReceiver {
++		void onJsResultComplete(JsResult result);
++	}
++
++	private final ResultReceiver receiver;
++	private boolean result;
++
++	public JsResult(ResultReceiver receiver) {
++		this.receiver = receiver;
++	}
++
++	public final void cancel() {
++		result = false;
++		if (receiver != null)
++			receiver.onJsResultComplete(this);
++	}
++
++	public final void confirm() {
++		result = true;
++		if (receiver != null)
++			receiver.onJsResultComplete(this);
++	}
++
++	public final boolean getResult() {
++		return result;
++	}
++}
+diff --git a/src/api-impl/android/webkit/PermissionRequest.java b/src/api-impl/android/webkit/PermissionRequest.java
+new file mode 100644
+index 00000000..f4588426
+--- /dev/null
++++ b/src/api-impl/android/webkit/PermissionRequest.java
+@@ -0,0 +1,18 @@
++package android.webkit;
++
++import android.net.Uri;
++
++public abstract class PermissionRequest {
++	public static final String RESOURCE_VIDEO_CAPTURE = "android.webkit.resource.VIDEO_CAPTURE";
++	public static final String RESOURCE_AUDIO_CAPTURE = "android.webkit.resource.AUDIO_CAPTURE";
++	public static final String RESOURCE_PROTECTED_MEDIA_ID = "android.webkit.resource.PROTECTED_MEDIA_ID";
++	public static final String RESOURCE_MIDI_SYSEX = "android.webkit.resource.MIDI_SYSEX";
++
++	public abstract Uri getOrigin();
++
++	public abstract String[] getResources();
++
++	public abstract void grant(String[] resources);
++
++	public abstract void deny();
++}
+diff --git a/src/api-impl/android/webkit/RenderProcessGoneDetail.java b/src/api-impl/android/webkit/RenderProcessGoneDetail.java
+new file mode 100644
+index 00000000..35cb45b6
+--- /dev/null
++++ b/src/api-impl/android/webkit/RenderProcessGoneDetail.java
+@@ -0,0 +1,7 @@
++package android.webkit;
++
++public abstract class RenderProcessGoneDetail {
++	public abstract boolean didCrash();
++
++	public abstract int rendererPriorityAtExit();
++}
+diff --git a/src/api-impl/android/webkit/SslErrorHandler.java b/src/api-impl/android/webkit/SslErrorHandler.java
+new file mode 100644
+index 00000000..5fe44e96
+--- /dev/null
++++ b/src/api-impl/android/webkit/SslErrorHandler.java
+@@ -0,0 +1,9 @@
++package android.webkit;
++
++import android.os.Handler;
++
++public class SslErrorHandler extends Handler {
++	public void proceed() {}
++
++	public void cancel() {}
++}
+diff --git a/src/api-impl/android/webkit/WebResourceError.java b/src/api-impl/android/webkit/WebResourceError.java
+new file mode 100644
+index 00000000..70437e14
+--- /dev/null
++++ b/src/api-impl/android/webkit/WebResourceError.java
+@@ -0,0 +1,7 @@
++package android.webkit;
++
++public abstract class WebResourceError {
++	public abstract int getErrorCode();
++
++	public abstract CharSequence getDescription();
++}
+diff --git a/src/api-impl/android/webkit/WebResourceRequest.java b/src/api-impl/android/webkit/WebResourceRequest.java
+index 396ec220..27ee4f6e 100644
+--- a/src/api-impl/android/webkit/WebResourceRequest.java
++++ b/src/api-impl/android/webkit/WebResourceRequest.java
+@@ -1,5 +1,6 @@
+ package android.webkit;
+ import android.net.Uri;
++import java.util.Collections;
+ import java.util.Map;
+ 
+ public interface WebResourceRequest {
+@@ -9,4 +10,43 @@ public interface WebResourceRequest {
+ 	boolean hasGesture();
+ 	String getMethod();
+ 	Map<String, String> getRequestHeaders();
++
++	/* what WebView hands its client for a navigation */
++	static final class Navigation implements WebResourceRequest {
++		private final Uri url;
++		private final boolean redirect;
++		private final boolean gesture;
++		private final String method;
++
++		Navigation(String url, boolean redirect, boolean gesture, String method) {
++			this.url = Uri.parse(url);
++			this.redirect = redirect;
++			this.gesture = gesture;
++			this.method = method != null ? method : "GET";
++		}
++
++		public Uri getUrl() {
++			return url;
++		}
++
++		public boolean isForMainFrame() {
++			return true;
++		}
++
++		public boolean isRedirect() {
++			return redirect;
++		}
++
++		public boolean hasGesture() {
++			return gesture;
++		}
++
++		public String getMethod() {
++			return method;
++		}
++
++		public Map<String, String> getRequestHeaders() {
++			return Collections.emptyMap();
++		}
++	}
+ }
+diff --git a/src/api-impl/android/webkit/WebViewClient.java b/src/api-impl/android/webkit/WebViewClient.java
+index ade03d1b..e89072c7 100644
+--- a/src/api-impl/android/webkit/WebViewClient.java
++++ b/src/api-impl/android/webkit/WebViewClient.java
+@@ -1,9 +1,90 @@
+ package android.webkit;
+ 
++import android.graphics.Bitmap;
++import android.net.http.SslError;
++import android.os.Message;
++import android.view.KeyEvent;
++
+ public class WebViewClient {
+-	public void onPageStarted(WebView view, String url) {}
+-	public void onPageFinished(WebView view, String url) {}
++	public static final int ERROR_UNKNOWN = -1;
++	public static final int ERROR_HOST_LOOKUP = -2;
++	public static final int ERROR_UNSUPPORTED_AUTH_SCHEME = -3;
++	public static final int ERROR_AUTHENTICATION = -4;
++	public static final int ERROR_PROXY_AUTHENTICATION = -5;
++	public static final int ERROR_CONNECT = -6;
++	public static final int ERROR_IO = -7;
++	public static final int ERROR_TIMEOUT = -8;
++	public static final int ERROR_REDIRECT_LOOP = -9;
++	public static final int ERROR_UNSUPPORTED_SCHEME = -10;
++	public static final int ERROR_FAILED_SSL_HANDSHAKE = -11;
++	public static final int ERROR_BAD_URL = -12;
++	public static final int ERROR_FILE = -13;
++	public static final int ERROR_FILE_NOT_FOUND = -14;
++	public static final int ERROR_TOO_MANY_REQUESTS = -15;
++	public static final int ERROR_UNSAFE_RESOURCE = -16;
++
+ 	public boolean shouldOverrideUrlLoading(WebView view, String url) {
+ 		return false; // continue loading the URL
+ 	}
++
++	public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
++		return shouldOverrideUrlLoading(view, request.getUrl().toString());
++	}
++
++	public void onPageStarted(WebView view, String url, Bitmap favicon) {}
++
++	public void onPageFinished(WebView view, String url) {}
++
++	public void onLoadResource(WebView view, String url) {}
++
++	public void onPageCommitVisible(WebView view, String url) {}
++
++	public WebResourceResponse shouldInterceptRequest(WebView view, String url) {
++		return null;
++	}
++
++	public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
++		return shouldInterceptRequest(view, request.getUrl().toString());
++	}
++
++	public void onTooManyRedirects(WebView view, Message cancelMsg, Message continueMsg) {
++		cancelMsg.sendToTarget();
++	}
++
++	public void onReceivedError(WebView view, int errorCode, String description, String failingUrl) {}
++
++	public void onReceivedError(WebView view, WebResourceRequest request, WebResourceError error) {
++		if (request.isForMainFrame())
++			onReceivedError(view, error.getErrorCode(), error.getDescription().toString(), request.getUrl().toString());
++	}
++
++	public void onReceivedHttpError(WebView view, WebResourceRequest request, WebResourceResponse errorResponse) {}
++
++	public void onFormResubmission(WebView view, Message dontResend, Message resend) {
++		dontResend.sendToTarget();
++	}
++
++	public void doUpdateVisitedHistory(WebView view, String url, boolean isReload) {}
++
++	public void onReceivedSslError(WebView view, SslErrorHandler handler, SslError error) {
++		handler.cancel();
++	}
++
++	public void onReceivedHttpAuthRequest(WebView view, HttpAuthHandler handler, String host, String realm) {
++		handler.cancel();
++	}
++
++	public boolean shouldOverrideKeyEvent(WebView view, KeyEvent event) {
++		return false;
++	}
++
++	public void onUnhandledKeyEvent(WebView view, KeyEvent event) {}
++
++	public void onScaleChanged(WebView view, float oldScale, float newScale) {}
++
++	public void onReceivedLoginRequest(WebView view, String realm, String account, String args) {}
++
++	public boolean onRenderProcessGone(WebView view, RenderProcessGoneDetail detail) {
++		return false;
++	}
+ }

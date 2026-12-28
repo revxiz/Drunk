@@ -1,0 +1,297 @@
+diff --git a/src/libandroid/egl.c b/src/libandroid/egl.c
+index 30ba805..1b4a332 100644
+--- a/src/libandroid/egl.c
++++ b/src/libandroid/egl.c
+@@ -1,6 +1,8 @@
+ #include <gdk/wayland/gdkwayland.h>
+ #include <gdk/x11/gdkx.h>
+ #include <gtk/gtk.h>
++#include <stdbool.h>
++#include <string.h>
+ 
+ #include <wayland-egl.h>
+ 
+@@ -14,6 +16,15 @@
+ #include "../api-impl-jni/defines.h"
+ #include "../api-impl-jni/widgets/android_view_SurfaceView.h"
+ 
++/* checked on every swap and framebuffer bind, so read the environment once */
++static bool direct_egl(void)
++{
++	static int direct = -1;
++	if (direct == -1)
++		direct = getenv("ATL_DIRECT_EGL") != NULL;
++	return direct;
++}
++
+ #include "native_window.h"
+ 
+ extern GtkWindow *window; // TODO: how do we get rid of this? the app won't pass anything useful to eglGetDisplay
+@@ -84,10 +95,23 @@ EGLBoolean bionic_eglPresentationTimeANDROID(EGLDisplay dpy, EGLSurface surface,
+ 	return EGL_TRUE;
+ }
+ 
++void bionic_glShaderSource(GLuint shader, GLsizei count, const GLchar *const *string, const GLint *length);
++const GLubyte *bionic_glGetString(GLenum name);
++const GLubyte *bionic_glGetStringi(GLenum name, GLuint index);
++void bionic_glGetIntegerv(GLenum pname, GLint *data);
++
+ void (*bionic_eglGetProcAddress(char const *procname))(void)
+ {
+ 	if (__unlikely__(!strcmp(procname, "eglPresentationTimeANDROID")))
+ 		return (void (*)(void))bionic_eglPresentationTimeANDROID;
++	if (__unlikely__(!strcmp(procname, "glShaderSource")))
++		return (void (*)(void))bionic_glShaderSource;
++	if (__unlikely__(!strcmp(procname, "glGetString")))
++		return (void (*)(void))bionic_glGetString;
++	if (__unlikely__(!strcmp(procname, "glGetStringi")))
++		return (void (*)(void))bionic_glGetStringi;
++	if (__unlikely__(!strcmp(procname, "glGetIntegerv")))
++		return (void (*)(void))bionic_glGetIntegerv;
+ 
+ 	return eglGetProcAddress(procname);
+ }
+@@ -115,6 +139,17 @@ EGLDisplay bionic_eglGetDisplay(EGLNativeDisplayType native_display)
+ 	}
+ }
+ 
++/* Android reference-counts eglInitialize/eglTerminate, so apps terminate the display
++ * whenever they tear down a renderer. The display handed out above is also the one
++ * GTK renders with, and desktop drivers terminate it immediately, which would leave
++ * GTK unable to create or bind its own GL contexts. Keep that display alive. */
++EGLBoolean bionic_eglTerminate(EGLDisplay display)
++{
++	if (display == bionic_eglGetDisplay(EGL_DEFAULT_DISPLAY))
++		return EGL_TRUE;
++	return eglTerminate(display);
++}
++
+ EGLBoolean bionic_eglChooseConfig(EGLDisplay display, EGLint *attrib_list, EGLConfig *configs, EGLint config_size, EGLint *num_config)
+ {
+ 	GdkDisplay *gdk_display = gtk_root_get_display(GTK_ROOT(window));
+@@ -265,7 +300,7 @@ EGLSurface bionic_eglCreateWindowSurface(EGLDisplay display, EGLConfig config, s
+ 
+ 	PrintConfigAttributes(display, config);
+ 	EGLSurface surface;
+-	if (getenv("ATL_DIRECT_EGL")) {
++	if (direct_egl()) {
+ 		surface = eglCreateWindowSurface(display, config, native_window->egl_window, attrib_list);
+ 	} else {
+ 		ATLSurface *atl_surface = g_object_new(atl_surface_get_type(), NULL);
+@@ -317,7 +352,7 @@ EGLBoolean bionic_eglDestroySurface(EGLDisplay display, EGLSurface surface)
+ 		return eglDestroySurface(display, surface);
+ 
+ 	EGLBoolean ret = EGL_TRUE;
+-	if (getenv("ATL_DIRECT_EGL")) {
++	if (direct_egl()) {
+ 		ret = eglDestroySurface(display, surface);
+ 	} else {
+ 		ATLSurface *atl_surface = surface;
+@@ -346,7 +381,7 @@ static GHashTable *read_surface_hashtable = NULL;
+ 
+ EGLBoolean bionic_eglMakeCurrent(EGLDisplay display, EGLSurface draw, EGLSurface read, EGLContext context)
+ {
+-	if (getenv("ATL_DIRECT_EGL"))
++	if (direct_egl())
+ 		return eglMakeCurrent(display, draw, read, context);
+ 	struct ANativeWindow *native_window = g_hash_table_lookup(egl_surface_hashtable, draw);
+ 	if (!native_window) {
+@@ -455,7 +490,7 @@ static gboolean queue_texture(gpointer data)
+ 
+ EGLBoolean bionic_eglSwapBuffers(EGLDisplay display, EGLSurface surface)
+ {
+-	if (getenv("ATL_DIRECT_EGL"))
++	if (direct_egl())
+ 		return eglSwapBuffers(display, surface);
+ 	struct ANativeWindow *native_window = g_hash_table_lookup(egl_surface_hashtable, surface);
+ 	if (!native_window) {
+@@ -481,7 +516,7 @@ EGLBoolean bionic_eglSwapBuffers(EGLDisplay display, EGLSurface surface)
+ 
+ EGLBoolean bionic_eglQuerySurface(EGLDisplay display, EGLSurface surface, EGLint attribute, EGLint *value)
+ {
+-	if (getenv("ATL_DIRECT_EGL"))
++	if (direct_egl())
+ 		return eglQuerySurface(display, surface, attribute, value);
+ 	struct ANativeWindow *native_window = g_hash_table_lookup(egl_surface_hashtable, surface);
+ 	if (!native_window)
+@@ -499,7 +534,7 @@ EGLBoolean bionic_eglQuerySurface(EGLDisplay display, EGLSurface surface, EGLint
+ 
+ EGLSurface bionic_eglGetCurrentSurface(EGLint readdraw)
+ {
+-	if (getenv("ATL_DIRECT_EGL"))
++	if (direct_egl())
+ 		return eglGetCurrentSurface(readdraw);
+ 	EGLContext current_context = eglGetCurrentContext();
+ 	if (readdraw == EGL_READ)
+@@ -512,8 +547,169 @@ EGLSurface bionic_eglGetCurrentSurface(EGLint readdraw)
+ 
+ void bionic_glBindFramebuffer(GLenum target, GLuint framebuffer)
+ {
+-	if (getenv("ATL_DIRECT_EGL") || framebuffer != 0)
++	if (direct_egl() || framebuffer != 0)
+ 		return glBindFramebuffer(target, framebuffer);
+ 	ATLSurface *atl_surface = g_hash_table_lookup(draw_surface_hashtable, eglGetCurrentContext());
+-	return glBindFramebuffer(target, atl_surface ? atl_surface->back_buffer->gl_framebuffer : 0);
++	/* back_buffer is NULL when eglSwapBuffers timed out waiting for a free buffer;
++	 * like eglSwapBuffers, draw into framebuffer 0 then and drop that frame */
++	return glBindFramebuffer(target, (atl_surface && atl_surface->back_buffer) ? atl_surface->back_buffer->gl_framebuffer : 0);
++}
++
++/* Roblox's GLSL ES shaders index uniform arrays with a uint plus int literals,
++ * "[((uint(POSITION.w) >> 8u) & 255u) * 1 + 0]". GLSL ES has no implicit int to uint
++ * conversion; mobile drivers let it pass, NVIDIA's compiler rejects the shader (C7011),
++ * and terrain and grass never draw. Such literals get the u suffix they need. */
++void bionic_glShaderSource(GLuint shader, GLsizei count, const GLchar *const *string, const GLint *length)
++{
++	static GRegex *uint_index;
++	if (!uint_index)
++		uint_index = g_regex_new("(u\\) \\* [0-9]+) \\+ ([0-9]+)\\]", G_REGEX_OPTIMIZE, 0, NULL);
++
++	GString *source = g_string_new(NULL);
++	for (GLsizei i = 0; i < count; i++)
++		g_string_append_len(source, string[i], (length && length[i] >= 0) ? length[i] : -1);
++	if (!g_regex_match(uint_index, source->str, 0, NULL)) {
++		g_string_free(source, TRUE);
++		glShaderSource(shader, count, string, length);
++		return;
++	}
++	char *fixed = g_regex_replace(uint_index, source->str, source->len, 0, "\\1u + \\2u]", 0, NULL);
++	g_string_free(source, TRUE);
++	glShaderSource(shader, 1, (const GLchar *const *)&fixed, NULL);
++	g_free(fixed);
++}
++
++/* Texture formats an app isn't told about. Desktop GPUs don't sample ASTC or ETC: their GL ES
++ * drivers decode such textures on the CPU while uploading and keep them uncompressed, so an
++ * app that prefers them (Roblox picks ASTC when it is offered) stalls whenever textures stream
++ * in, and saves no video memory. ATL_GL_HIDE_FORMATS is a comma separated list of "astc" and
++ * "etc" (ETC1, ETC2 and EAC). */
++#define HIDE_ASTC 1
++#define HIDE_ETC 2
++#define GL_NUM_EXTENSIONS_ 0x821D
++#define GL_NUM_COMPRESSED_TEXTURE_FORMATS_ 0x86A2
++#define GL_COMPRESSED_TEXTURE_FORMATS_ 0x86A3
++
++const GLubyte *glGetStringi(GLenum name, GLuint index);
++
++static int hidden_formats(void)
++{
++	static int hidden = -1;
++	if (hidden == -1) {
++		int value = 0;
++		const char *list = getenv("ATL_GL_HIDE_FORMATS");
++		g_auto(GStrv) items = g_strsplit(list ? list : "", ",", -1);
++		for (char **item = items; *item; item++) {
++			if (!g_ascii_strcasecmp(g_strstrip(*item), "astc"))
++				value |= HIDE_ASTC;
++			else if (!g_ascii_strcasecmp(*item, "etc"))
++				value |= HIDE_ETC;
++		}
++		hidden = value;
++	}
++	return hidden;
++}
++
++static bool extension_hidden(const char *name, int hidden)
++{
++	if ((hidden & HIDE_ASTC) && strstr(name, "_texture_compression_astc"))
++		return true;
++	if ((hidden & HIDE_ETC) && strstr(name, "_ETC1_RGB8_"))
++		return true;
++	return false;
++}
++
++static bool format_hidden(GLint format, int hidden)
++{
++	/* ASTC 2D 0x93B0-0x93BD and sRGB 0x93D0-0x93DD, the OES 3D blocks 0x93C0-0x93C9 and 0x93E0-0x93E9 */
++	if ((hidden & HIDE_ASTC) && format >= 0x93B0 && format <= 0x93E9)
++		return true;
++	/* ETC2 and EAC 0x9270-0x9279, ETC1 0x8D64 */
++	if ((hidden & HIDE_ETC) && ((format >= 0x9270 && format <= 0x9279) || format == 0x8D64))
++		return true;
++	return false;
++}
++
++static GMutex filtered_lock;
++static GPtrArray *filtered_list;
++static char *filtered_string;
++
++/* the extension list is the driver's, the same for every context; built with a context current */
++static void build_filtered_extensions(int hidden)
++{
++	g_mutex_lock(&filtered_lock);
++	if (!filtered_list) {
++		GPtrArray *list = g_ptr_array_new();
++		GString *joined = g_string_new(NULL);
++		GLint count = 0;
++		glGetIntegerv(GL_NUM_EXTENSIONS_, &count);
++		g_auto(GStrv) split = NULL;
++		if (count <= 0) {
++			const char *all = (const char *)glGetString(GL_EXTENSIONS);
++			split = g_strsplit(all ? all : "", " ", -1);
++		}
++		for (GLint i = 0; split ? split[i] != NULL : i < count; i++) {
++			const char *name = split ? split[i] : (const char *)glGetStringi(GL_EXTENSIONS, i);
++			if (!name || !*name || extension_hidden(name, hidden))
++				continue;
++			g_ptr_array_add(list, g_strdup(name));
++			if (joined->len)
++				g_string_append_c(joined, ' ');
++			g_string_append(joined, name);
++		}
++		filtered_string = g_string_free(joined, FALSE);
++		__atomic_store_n(&filtered_list, list, __ATOMIC_RELEASE);
++	}
++	g_mutex_unlock(&filtered_lock);
++}
++
++const GLubyte *bionic_glGetString(GLenum name)
++{
++	int hidden = hidden_formats();
++	if (name != GL_EXTENSIONS || !hidden)
++		return glGetString(name);
++	if (!__atomic_load_n(&filtered_list, __ATOMIC_ACQUIRE))
++		build_filtered_extensions(hidden);
++	return (const GLubyte *)filtered_string;
++}
++
++const GLubyte *bionic_glGetStringi(GLenum name, GLuint index)
++{
++	int hidden = hidden_formats();
++	if (name != GL_EXTENSIONS || !hidden)
++		return glGetStringi(name, index);
++	if (!__atomic_load_n(&filtered_list, __ATOMIC_ACQUIRE))
++		build_filtered_extensions(hidden);
++	return index < filtered_list->len ? g_ptr_array_index(filtered_list, index) : NULL;
++}
++
++void bionic_glGetIntegerv(GLenum pname, GLint *data)
++{
++	int hidden = hidden_formats();
++	if (!hidden || (pname != GL_NUM_EXTENSIONS_ && pname != GL_NUM_COMPRESSED_TEXTURE_FORMATS_ && pname != GL_COMPRESSED_TEXTURE_FORMATS_)) {
++		glGetIntegerv(pname, data);
++		return;
++	}
++	if (pname == GL_NUM_EXTENSIONS_) {
++		if (!__atomic_load_n(&filtered_list, __ATOMIC_ACQUIRE))
++			build_filtered_extensions(hidden);
++		*data = filtered_list->len;
++		return;
++	}
++	GLint count = 0;
++	glGetIntegerv(GL_NUM_COMPRESSED_TEXTURE_FORMATS_, &count);
++	GLint *formats = g_new0(GLint, MAX(count, 1));
++	if (count > 0)
++		glGetIntegerv(GL_COMPRESSED_TEXTURE_FORMATS_, formats);
++	GLint kept = 0;
++	for (GLint i = 0; i < count; i++) {
++		if (format_hidden(formats[i], hidden))
++			continue;
++		if (pname == GL_COMPRESSED_TEXTURE_FORMATS_)
++			data[kept] = formats[i];
++		kept++;
++	}
++	if (pname == GL_NUM_COMPRESSED_TEXTURE_FORMATS_)
++		*data = kept;
++	g_free(formats);
+ }

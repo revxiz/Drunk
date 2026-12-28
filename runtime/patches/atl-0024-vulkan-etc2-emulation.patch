@@ -1,0 +1,2409 @@
+diff --git a/src/libandroid/etc2_transcode.c b/src/libandroid/etc2_transcode.c
+new file mode 100644
+index 00000000..bcd32845
+--- /dev/null
++++ b/src/libandroid/etc2_transcode.c
+@@ -0,0 +1,1109 @@
++/* ETC2 and EAC blocks rewritten as BC blocks of the same size, for Vulkan drivers that sample BC
++ * formats but not ETC2 (desktop GPUs). Decoding follows the Khronos Data Format Specification;
++ * the BC encoders use correlation-oriented bounding-box fitting with fast integer refinement and
++ * optional SSE4.1 vectorization on x86_64. */
++
++#include <math.h>
++#include <pthread.h>
++#include <stdatomic.h>
++#include <stdlib.h>
++#include <string.h>
++
++#if defined(__x86_64__)
++#include <smmintrin.h>
++#endif
++
++#include "etc2_transcode.h"
++
++static const int etc1_modifiers[8][4] = {
++	{2, 8, -2, -8},
++	{5, 17, -5, -17},
++	{9, 29, -9, -29},
++	{13, 42, -13, -42},
++	{18, 60, -18, -60},
++	{24, 80, -24, -80},
++	{33, 106, -33, -106},
++	{47, 183, -47, -183},
++};
++
++static const int etc2_distances[8] = {3, 6, 11, 16, 23, 32, 41, 64};
++
++static const int eac_modifiers[16][8] = {
++	{-3, -6, -9, -15, 2, 5, 8, 14},
++	{-3, -7, -10, -13, 2, 6, 9, 12},
++	{-2, -5, -8, -13, 1, 4, 7, 12},
++	{-2, -4, -6, -13, 1, 3, 5, 12},
++	{-3, -6, -8, -12, 2, 5, 7, 11},
++	{-3, -7, -9, -11, 2, 6, 8, 10},
++	{-4, -7, -8, -11, 3, 6, 7, 10},
++	{-3, -5, -8, -11, 2, 4, 7, 10},
++	{-2, -6, -8, -10, 1, 5, 7, 9},
++	{-2, -5, -8, -10, 1, 4, 7, 9},
++	{-2, -4, -8, -10, 1, 3, 7, 9},
++	{-2, -5, -7, -10, 1, 4, 6, 9},
++	{-3, -4, -7, -10, 2, 3, 6, 9},
++	{-1, -2, -3, -10, 0, 1, 2, 9},
++	{-4, -6, -8, -9, 3, 5, 7, 8},
++	{-3, -5, -7, -9, 2, 4, 6, 8},
++};
++
++size_t etc2_block_bytes(enum etc2_kind kind)
++{
++	return (kind == ETC2_KIND_RGBA8 || kind == ETC2_KIND_RG11 || kind == ETC2_KIND_RG11_SIGNED) ? 16 : 8;
++}
++
++static inline uint64_t load_be64(const uint8_t *p)
++{
++	uint64_t v;
++	memcpy(&v, p, sizeof(v));
++#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
++	return __builtin_bswap64(v);
++#else
++	return v;
++#endif
++}
++
++static inline int bits(uint64_t v, int hi, int lo)
++{
++	return (int)((v >> lo) & ((1ull << (hi - lo + 1)) - 1));
++}
++
++static inline int clamp_int(int v, int lo, int hi)
++{
++	return v < lo ? lo : v > hi ? hi : v;
++}
++
++static inline uint8_t clamp_u8(int v)
++{
++	return (uint8_t)(v < 0 ? 0 : v > 255 ? 255 : v);
++}
++
++static inline int sign_extend3(int v) { return v >= 4 ? v - 8 : v; }
++static inline int extend4(int v) { return (v << 4) | v; }
++static inline int extend5(int v) { return (v << 3) | (v >> 2); }
++static inline int extend6(int v) { return (v << 2) | (v >> 4); }
++static inline int extend7(int v) { return (v << 1) | (v >> 6); }
++
++static inline void decode_paint_indexed(const uint8_t paint[4][4], uint64_t b, uint8_t rgba[16][4])
++{
++	uint32_t lsb = (uint32_t)b;
++	uint32_t msb = (uint32_t)(b >> 16);
++	for (int x = 0; x < 4; x++) {
++		for (int y = 0; y < 4; y++) {
++			uint32_t idx = ((msb & 1u) << 1) | (lsb & 1u);
++			memcpy(rgba[y * 4 + x], paint[idx], 4);
++			lsb >>= 1;
++			msb >>= 1;
++		}
++	}
++}
++
++static void decode_t_mode(uint64_t b, bool opaque, uint8_t rgba[16][4])
++{
++	int c1[3] = {extend4((bits(b, 60, 59) << 2) | bits(b, 57, 56)), extend4(bits(b, 55, 52)), extend4(bits(b, 51, 48))};
++	int c2[3] = {extend4(bits(b, 47, 44)), extend4(bits(b, 43, 40)), extend4(bits(b, 39, 36))};
++	int d = etc2_distances[(bits(b, 35, 34) << 1) | bits(b, 32, 32)];
++	uint8_t paint[4][4];
++	for (int c = 0; c < 3; c++) {
++		paint[0][c] = (uint8_t)c1[c];
++		paint[1][c] = clamp_u8(c2[c] + d);
++		paint[2][c] = (uint8_t)c2[c];
++		paint[3][c] = clamp_u8(c2[c] - d);
++	}
++	paint[0][3] = paint[1][3] = paint[2][3] = paint[3][3] = 255;
++	if (!opaque)
++		paint[2][0] = paint[2][1] = paint[2][2] = paint[2][3] = 0;
++	decode_paint_indexed(paint, b, rgba);
++}
++
++static void decode_h_mode(uint64_t b, bool opaque, uint8_t rgba[16][4])
++{
++	int r1 = bits(b, 62, 59);
++	int g1 = (bits(b, 58, 56) << 1) | bits(b, 52, 52);
++	int b1 = (bits(b, 51, 51) << 3) | bits(b, 49, 47);
++	int r2 = bits(b, 46, 43), g2 = bits(b, 42, 39), b2 = bits(b, 38, 35);
++	int order = ((r1 << 8) | (g1 << 4) | b1) >= ((r2 << 8) | (g2 << 4) | b2);
++	int d = etc2_distances[(bits(b, 34, 34) << 2) | (bits(b, 32, 32) << 1) | order];
++	int c1[3] = {extend4(r1), extend4(g1), extend4(b1)};
++	int c2[3] = {extend4(r2), extend4(g2), extend4(b2)};
++	uint8_t paint[4][4];
++	for (int c = 0; c < 3; c++) {
++		paint[0][c] = clamp_u8(c1[c] + d);
++		paint[1][c] = clamp_u8(c1[c] - d);
++		paint[2][c] = clamp_u8(c2[c] + d);
++		paint[3][c] = clamp_u8(c2[c] - d);
++	}
++	paint[0][3] = paint[1][3] = paint[2][3] = paint[3][3] = 255;
++	if (!opaque)
++		paint[2][0] = paint[2][1] = paint[2][2] = paint[2][3] = 0;
++	decode_paint_indexed(paint, b, rgba);
++}
++
++static void decode_planar_mode(uint64_t b, uint8_t rgba[16][4])
++{
++	int o0 = extend6(bits(b, 62, 57));
++	int o1 = extend7((bits(b, 56, 56) << 6) | bits(b, 54, 49));
++	int o2 = extend6((bits(b, 48, 48) << 5) | (bits(b, 44, 43) << 3) | bits(b, 41, 39));
++	int dh0 = extend6((bits(b, 38, 34) << 1) | bits(b, 32, 32)) - o0;
++	int dh1 = extend7(bits(b, 31, 25)) - o1;
++	int dh2 = extend6(bits(b, 24, 19)) - o2;
++	int dv0 = extend6(bits(b, 18, 13)) - o0;
++	int dv1 = extend7(bits(b, 12, 6)) - o1;
++	int dv2 = extend6(bits(b, 5, 0)) - o2;
++	int r_row = 4 * o0 + 2;
++	int g_row = 4 * o1 + 2;
++	int b_row = 4 * o2 + 2;
++	for (int y = 0; y < 4; y++) {
++		int r = r_row, g = g_row, bl = b_row;
++		for (int x = 0; x < 4; x++) {
++			uint8_t *px = rgba[y * 4 + x];
++			px[0] = clamp_u8(r >> 2);
++			px[1] = clamp_u8(g >> 2);
++			px[2] = clamp_u8(bl >> 2);
++			px[3] = 255;
++			r += dh0;
++			g += dh1;
++			bl += dh2;
++		}
++		r_row += dv0;
++		g_row += dv1;
++		b_row += dv2;
++	}
++}
++
++void etc2_decode_rgb(const uint8_t block[8], uint8_t rgba[16][4], bool punchthrough)
++{
++	uint64_t b = load_be64(block);
++	/* bit 33 is the differential flag, or the opaque flag of punch-through blocks */
++	bool flag = (b >> 33) & 1u;
++	bool opaque = !punchthrough || flag;
++	int base[2][3];
++	if (!punchthrough && !flag) {
++		for (int c = 0; c < 3; c++) {
++			base[0][c] = extend4(bits(b, 63 - 8 * c, 60 - 8 * c));
++			base[1][c] = extend4(bits(b, 59 - 8 * c, 56 - 8 * c));
++		}
++	} else {
++		int first[3], second[3];
++		for (int c = 0; c < 3; c++) {
++			first[c] = bits(b, 63 - 8 * c, 59 - 8 * c);
++			second[c] = first[c] + sign_extend3(bits(b, 58 - 8 * c, 56 - 8 * c));
++		}
++		if ((unsigned)second[0] > 31u) {
++			decode_t_mode(b, opaque, rgba);
++			return;
++		}
++		if ((unsigned)second[1] > 31u) {
++			decode_h_mode(b, opaque, rgba);
++			return;
++		}
++		if ((unsigned)second[2] > 31u) {
++			decode_planar_mode(b, rgba);
++			return;
++		}
++		for (int c = 0; c < 3; c++) {
++			base[0][c] = extend5(first[c]);
++			base[1][c] = extend5(second[c]);
++		}
++	}
++	int table[2] = {bits(b, 39, 37), bits(b, 36, 34)};
++	bool flip = (b >> 32) & 1u;
++	uint8_t pal[2][4][4];
++	for (int sub = 0; sub < 2; sub++) {
++		const int *mod = etc1_modifiers[table[sub]];
++		for (int i = 0; i < 4; i++) {
++			if (!opaque && i == 2) {
++				pal[sub][i][0] = pal[sub][i][1] = pal[sub][i][2] = pal[sub][i][3] = 0;
++			} else {
++				int m = (!opaque && i == 0) ? 0 : mod[i];
++				pal[sub][i][0] = clamp_u8(base[sub][0] + m);
++				pal[sub][i][1] = clamp_u8(base[sub][1] + m);
++				pal[sub][i][2] = clamp_u8(base[sub][2] + m);
++				pal[sub][i][3] = 255;
++			}
++		}
++	}
++	uint32_t lsb = (uint32_t)b;
++	uint32_t msb = (uint32_t)(b >> 16);
++	if (!flip) {
++		for (int x = 0; x < 4; x++) {
++			const uint8_t (*p)[4] = pal[x >> 1];
++			for (int y = 0; y < 4; y++) {
++				uint32_t idx = ((msb & 1u) << 1) | (lsb & 1u);
++				memcpy(rgba[y * 4 + x], p[idx], 4);
++				lsb >>= 1;
++				msb >>= 1;
++			}
++		}
++	} else {
++		for (int x = 0; x < 4; x++) {
++			for (int y = 0; y < 4; y++) {
++				uint32_t idx = ((msb & 1u) << 1) | (lsb & 1u);
++				memcpy(rgba[y * 4 + x], pal[y >> 1][idx], 4);
++				lsb >>= 1;
++				msb >>= 1;
++			}
++		}
++	}
++}
++
++void etc2_decode_eac8(const uint8_t block[8], uint8_t alpha[16])
++{
++	uint64_t b = load_be64(block);
++	int base = (int)(b >> 56);
++	int multiplier = (int)((b >> 52) & 0xf);
++	if (multiplier == 0) {
++		memset(alpha, base, 16);
++		return;
++	}
++	const int *modifiers = eac_modifiers[(b >> 48) & 0xf];
++	uint8_t lut[8];
++	for (int k = 0; k < 8; k++)
++		lut[k] = clamp_u8(base + modifiers[k] * multiplier);
++	uint64_t idx = b << 16;
++	for (int x = 0; x < 4; x++) {
++		for (int y = 0; y < 4; y++) {
++			alpha[y * 4 + x] = lut[idx >> 61];
++			idx <<= 3;
++		}
++	}
++}
++
++void etc2_decode_r11(const uint8_t block[8], int value[16], bool is_signed)
++{
++	uint64_t b = load_be64(block);
++	int base = (int)(b >> 56);
++	int multiplier = (int)((b >> 52) & 0xf);
++	const int *modifiers = eac_modifiers[(b >> 48) & 0xf];
++	int lut[8];
++	if (is_signed) {
++		base = base >= 128 ? (base == 128 ? -127 : base - 256) : base;
++		int scale = multiplier ? multiplier * 8 : 1;
++		int base8 = base * 8;
++		for (int k = 0; k < 8; k++)
++			lut[k] = clamp_int(base8 + modifiers[k] * scale, -1023, 1023);
++	} else {
++		int scale = multiplier ? multiplier * 8 : 1;
++		int base8 = base * 8 + 4;
++		for (int k = 0; k < 8; k++)
++			lut[k] = clamp_int(base8 + modifiers[k] * scale, 0, 2047);
++	}
++	uint64_t idx = b << 16;
++	for (int x = 0; x < 4; x++) {
++		for (int y = 0; y < 4; y++) {
++			value[y * 4 + x] = lut[idx >> 61];
++			idx <<= 3;
++		}
++	}
++}
++
++/* Shared lookup tables initialized once */
++
++static uint8_t single5[256][2], single6[256][2];
++static uint8_t quant5[256], quant6[256];
++static uint32_t bc4_inv[256];
++static pthread_once_t tables_once = PTHREAD_ONCE_INIT;
++static atomic_bool tables_ready;
++
++/* endpoint pairs whose 2/3 point lands nearest each 8-bit value, preferring close pairs since
++ * hardware rounds the interpolation slightly differently */
++static void init_tables_impl(void)
++{
++	for (int bits_ = 5; bits_ <= 6; bits_++) {
++		int levels = 1 << bits_;
++		uint8_t (*table)[2] = bits_ == 5 ? single5 : single6;
++		for (int value = 0; value < 256; value++) {
++			int best = 1 << 30;
++			for (int hi = 0; hi < levels; hi++) {
++				for (int lo = 0; lo < levels; lo++) {
++					int a = bits_ == 5 ? extend5(hi) : extend6(hi);
++					int b = bits_ == 5 ? extend5(lo) : extend6(lo);
++					int err = abs((2 * a + b) / 3 - value) * 100 + abs(a - b) * 3;
++					if (err < best) {
++						best = err;
++						table[value][0] = (uint8_t)hi;
++						table[value][1] = (uint8_t)lo;
++					}
++				}
++			}
++		}
++	}
++	for (int v = 0; v < 256; v++) {
++		quant5[v] = (uint8_t)((v * 31 + 127) / 255);
++		quant6[v] = (uint8_t)((v * 63 + 127) / 255);
++	}
++	bc4_inv[0] = 0;
++	for (uint32_t r = 1; r < 256; r++)
++		bc4_inv[r] = ((1u << 24) + 2u * r - 1u) / (2u * r);
++	atomic_store_explicit(&tables_ready, true, memory_order_release);
++}
++
++static inline void ensure_tables(void)
++{
++	if (!atomic_load_explicit(&tables_ready, memory_order_acquire))
++		pthread_once(&tables_once, init_tables_impl);
++}
++
++/* BC1 helpers */
++
++static inline uint16_t pack565_rgb(int r, int g, int b)
++{
++	return (uint16_t)(((uint16_t)quant5[r] << 11) | ((uint16_t)quant6[g] << 5) | (uint16_t)quant5[b]);
++}
++
++static inline void unpack565(uint16_t v, int *r, int *g, int *b)
++{
++	*r = extend5(v >> 11);
++	*g = extend6((v >> 5) & 63);
++	*b = extend5(v & 31);
++}
++
++static inline void store_bc1_raw(uint8_t block[8], uint16_t c0, uint16_t c1, uint32_t packed)
++{
++	block[0] = (uint8_t)(c0 & 0xff);
++	block[1] = (uint8_t)(c0 >> 8);
++	block[2] = (uint8_t)(c1 & 0xff);
++	block[3] = (uint8_t)(c1 >> 8);
++	block[4] = (uint8_t)(packed & 0xff);
++	block[5] = (uint8_t)((packed >> 8) & 0xff);
++	block[6] = (uint8_t)((packed >> 16) & 0xff);
++	block[7] = (uint8_t)(packed >> 24);
++}
++
++static inline void store_bc1_solid(uint8_t block[8], uint8_t r, uint8_t g, uint8_t b)
++{
++	static const uint32_t fill_bits[4] = {0x00000000u, 0x55555555u, 0xAAAAAAAAu, 0xFFFFFFFFu};
++	uint16_t c0 = (uint16_t)(((uint16_t)single5[r][0] << 11) | ((uint16_t)single6[g][0] << 5) | single5[b][0]);
++	uint16_t c1 = (uint16_t)(((uint16_t)single5[r][1] << 11) | ((uint16_t)single6[g][1] << 5) | single5[b][1]);
++	if (c0 > c1)
++		store_bc1_raw(block, c0, c1, fill_bits[2]);
++	else if (c0 < c1)
++		store_bc1_raw(block, c1, c0, fill_bits[3]);
++	else
++		store_bc1_raw(block, c0, c1, 0);
++}
++
++/* Spreads 16 bits into even bit positions of a 32-bit word (Morton interleave helper). */
++static inline uint32_t spread16(uint32_t x)
++{
++	x = (x | (x << 8)) & 0x00FF00FFu;
++	x = (x | (x << 4)) & 0x0F0F0F0Fu;
++	x = (x | (x << 2)) & 0x33333333u;
++	x = (x | (x << 1)) & 0x55555555u;
++	return x;
++}
++
++/* Integer least-squares refinement for 4-color BC1 (weights 3, 0, 2, 1 for indices 0, 1, 2, 3).
++ * Returns false if the endpoints are underdetermined or unchanged. */
++static inline bool bc1_refine_opaque(const uint8_t rgba[16][4], uint32_t packed, uint16_t *out_c0, uint16_t *out_c1)
++{
++	static const uint8_t w_table[4] = {3, 0, 2, 1};
++	int a = 0, b = 0, c = 0;
++	int x0r = 0, x0g = 0, x0b = 0;
++	int x1r = 0, x1g = 0, x1b = 0;
++	uint32_t p = packed;
++	for (int i = 0; i < 16; i++) {
++		int w = w_table[p & 3u];
++		int iw = 3 - w;
++		p >>= 2;
++		a += w * w;
++		b += w * iw;
++		c += iw * iw;
++		int r = rgba[i][0], g = rgba[i][1], bl = rgba[i][2];
++		x0r += w * r;
++		x0g += w * g;
++		x0b += w * bl;
++		x1r += iw * r;
++		x1g += iw * g;
++		x1b += iw * bl;
++	}
++	int det = a * c - b * b;
++	if (det == 0)
++		return false;
++	float scale = 3.0f / (float)det;
++	int r0 = clamp_int((int)((float)(x0r * c - x1r * b) * scale + 0.5f), 0, 255);
++	int g0 = clamp_int((int)((float)(x0g * c - x1g * b) * scale + 0.5f), 0, 255);
++	int b0 = clamp_int((int)((float)(x0b * c - x1b * b) * scale + 0.5f), 0, 255);
++	int r1 = clamp_int((int)((float)(x1r * a - x0r * b) * scale + 0.5f), 0, 255);
++	int g1 = clamp_int((int)((float)(x1g * a - x0g * b) * scale + 0.5f), 0, 255);
++	int b1 = clamp_int((int)((float)(x1b * a - x0b * b) * scale + 0.5f), 0, 255);
++	*out_c0 = pack565_rgb(r0, g0, b0);
++	*out_c1 = pack565_rgb(r1, g1, b1);
++	return true;
++}
++
++static inline uint32_t bc1_assign_opaque_scalar(const uint8_t rgba[16][4], uint16_t c0, uint16_t c1)
++{
++	int p0r, p0g, p0b, p1r, p1g, p1b;
++	unpack565(c0, &p0r, &p0g, &p0b);
++	unpack565(c1, &p1r, &p1g, &p1b);
++	int dr = p0r - p1r, dg = p0g - p1g, db = p0b - p1b;
++	int len = dr * dr + dg * dg + db * db;
++	if (!len)
++		return 0;
++	int base = p1r * dr + p1g * dg + p1b * db;
++	int th0 = base + len / 6;
++	int th1 = base + len / 2;
++	int th2 = base + (5 * len) / 6;
++	uint32_t lo16 = 0, hi16 = 0;
++	for (int i = 0; i < 16; i++) {
++		int dot = rgba[i][0] * dr + rgba[i][1] * dg + rgba[i][2] * db;
++		uint32_t m0 = (uint32_t)(dot > th0);
++		uint32_t m1 = (uint32_t)(dot > th1);
++		uint32_t m2 = (uint32_t)(dot > th2);
++		lo16 |= (m1 ^ 1u) << i;
++		hi16 |= (m0 ^ m2) << i;
++	}
++	return spread16(lo16) | (spread16(hi16) << 1);
++}
++
++#if defined(__x86_64__)
++__attribute__((target("sse4.1"))) static inline int hsum_epi32(__m128i v)
++{
++	v = _mm_add_epi32(v, _mm_shuffle_epi32(v, _MM_SHUFFLE(1, 0, 3, 2)));
++	v = _mm_add_epi32(v, _mm_shuffle_epi32(v, _MM_SHUFFLE(2, 3, 0, 1)));
++	return _mm_cvtsi128_si32(v);
++}
++
++__attribute__((target("sse4.1"))) static inline uint32_t bc1_assign_opaque_sse41_vecs(__m128i p0, __m128i p1, __m128i p2, __m128i p3, uint16_t c0, uint16_t c1,
++                                                                                       __m128i *out_w01, __m128i *out_w23, uint32_t *out_m0, uint32_t *out_m1, uint32_t *out_m2)
++{
++	int p0r, p0g, p0b, p1r, p1g, p1b;
++	unpack565(c0, &p0r, &p0g, &p0b);
++	unpack565(c1, &p1r, &p1g, &p1b);
++	int dr = p0r - p1r, dg = p0g - p1g, db = p0b - p1b;
++	int len = dr * dr + dg * dg + db * db;
++	if (!len) {
++		if (out_w01) {
++			*out_w01 = _mm_setzero_si128();
++			*out_w23 = _mm_setzero_si128();
++			*out_m0 = *out_m1 = *out_m2 = 0;
++		}
++		return 0;
++	}
++	int base = p1r * dr + p1g * dg + p1b * db;
++	__m128i vth0 = _mm_set1_epi32(base + len / 6);
++	__m128i vth1 = _mm_set1_epi32(base + len / 2);
++	__m128i vth2 = _mm_set1_epi32(base + (5 * len) / 6);
++	__m128i vdir = _mm_setr_epi16((int16_t)dr, (int16_t)dg, (int16_t)db, 0, (int16_t)dr, (int16_t)dg, (int16_t)db, 0);
++
++	__m128i d0 = _mm_hadd_epi32(_mm_madd_epi16(_mm_cvtepu8_epi16(p0), vdir),
++	                            _mm_madd_epi16(_mm_cvtepu8_epi16(_mm_srli_si128(p0, 8)), vdir));
++	__m128i d1 = _mm_hadd_epi32(_mm_madd_epi16(_mm_cvtepu8_epi16(p1), vdir),
++	                            _mm_madd_epi16(_mm_cvtepu8_epi16(_mm_srli_si128(p1, 8)), vdir));
++	__m128i d2 = _mm_hadd_epi32(_mm_madd_epi16(_mm_cvtepu8_epi16(p2), vdir),
++	                            _mm_madd_epi16(_mm_cvtepu8_epi16(_mm_srli_si128(p2, 8)), vdir));
++	__m128i d3 = _mm_hadd_epi32(_mm_madd_epi16(_mm_cvtepu8_epi16(p3), vdir),
++	                            _mm_madd_epi16(_mm_cvtepu8_epi16(_mm_srli_si128(p3, 8)), vdir));
++
++	__m128i c0_0 = _mm_cmpgt_epi32(d0, vth0), c0_1 = _mm_cmpgt_epi32(d1, vth0), c0_2 = _mm_cmpgt_epi32(d2, vth0), c0_3 = _mm_cmpgt_epi32(d3, vth0);
++	__m128i c1_0 = _mm_cmpgt_epi32(d0, vth1), c1_1 = _mm_cmpgt_epi32(d1, vth1), c1_2 = _mm_cmpgt_epi32(d2, vth1), c1_3 = _mm_cmpgt_epi32(d3, vth1);
++	__m128i c2_0 = _mm_cmpgt_epi32(d0, vth2), c2_1 = _mm_cmpgt_epi32(d1, vth2), c2_2 = _mm_cmpgt_epi32(d2, vth2), c2_3 = _mm_cmpgt_epi32(d3, vth2);
++
++	uint32_t m0 = (uint32_t)_mm_movemask_ps(_mm_castsi128_ps(c0_0))
++	              | ((uint32_t)_mm_movemask_ps(_mm_castsi128_ps(c0_1)) << 4)
++	              | ((uint32_t)_mm_movemask_ps(_mm_castsi128_ps(c0_2)) << 8)
++	              | ((uint32_t)_mm_movemask_ps(_mm_castsi128_ps(c0_3)) << 12);
++	uint32_t m1 = (uint32_t)_mm_movemask_ps(_mm_castsi128_ps(c1_0))
++	              | ((uint32_t)_mm_movemask_ps(_mm_castsi128_ps(c1_1)) << 4)
++	              | ((uint32_t)_mm_movemask_ps(_mm_castsi128_ps(c1_2)) << 8)
++	              | ((uint32_t)_mm_movemask_ps(_mm_castsi128_ps(c1_3)) << 12);
++	uint32_t m2 = (uint32_t)_mm_movemask_ps(_mm_castsi128_ps(c2_0))
++	              | ((uint32_t)_mm_movemask_ps(_mm_castsi128_ps(c2_1)) << 4)
++	              | ((uint32_t)_mm_movemask_ps(_mm_castsi128_ps(c2_2)) << 8)
++	              | ((uint32_t)_mm_movemask_ps(_mm_castsi128_ps(c2_3)) << 12);
++
++	if (out_w01) {
++		/* cmpgt yields -1 for true, 0 for false, so -(c0 + c1 + c2) gives least-squares weight w in 0..3 */
++		__m128i z = _mm_setzero_si128();
++		__m128i w0 = _mm_sub_epi32(z, _mm_add_epi32(_mm_add_epi32(c0_0, c1_0), c2_0));
++		__m128i w1 = _mm_sub_epi32(z, _mm_add_epi32(_mm_add_epi32(c0_1, c1_1), c2_1));
++		__m128i w2 = _mm_sub_epi32(z, _mm_add_epi32(_mm_add_epi32(c0_2, c1_2), c2_2));
++		__m128i w3 = _mm_sub_epi32(z, _mm_add_epi32(_mm_add_epi32(c0_3, c1_3), c2_3));
++		*out_w01 = _mm_packs_epi32(w0, w1);
++		*out_w23 = _mm_packs_epi32(w2, w3);
++		*out_m0 = m0;
++		*out_m1 = m1;
++		*out_m2 = m2;
++	}
++
++	uint32_t lo16 = (~m1) & 0xFFFFu;
++	uint32_t hi16 = m0 ^ m2;
++	return spread16(lo16) | (spread16(hi16) << 1);
++}
++
++__attribute__((target("sse4.1"))) static void bc1_encode_opaque_sse41(const uint8_t rgba[16][4], uint8_t block[8])
++{
++	__m128i p0 = _mm_loadu_si128((const __m128i *)rgba[0]);
++	__m128i p1 = _mm_loadu_si128((const __m128i *)rgba[4]);
++	__m128i p2 = _mm_loadu_si128((const __m128i *)rgba[8]);
++	__m128i p3 = _mm_loadu_si128((const __m128i *)rgba[12]);
++
++	__m128i mn = _mm_min_epu8(_mm_min_epu8(p0, p1), _mm_min_epu8(p2, p3));
++	__m128i mx = _mm_max_epu8(_mm_max_epu8(p0, p1), _mm_max_epu8(p2, p3));
++	mn = _mm_min_epu8(mn, _mm_shuffle_epi32(mn, _MM_SHUFFLE(1, 0, 3, 2)));
++	mx = _mm_max_epu8(mx, _mm_shuffle_epi32(mx, _MM_SHUFFLE(1, 0, 3, 2)));
++	mn = _mm_min_epu8(mn, _mm_shuffle_epi32(mn, _MM_SHUFFLE(2, 3, 0, 1)));
++	mx = _mm_max_epu8(mx, _mm_shuffle_epi32(mx, _MM_SHUFFLE(2, 3, 0, 1)));
++
++	uint32_t lo32 = (uint32_t)_mm_cvtsi128_si32(mn);
++	uint32_t hi32 = (uint32_t)_mm_cvtsi128_si32(mx);
++	if (((lo32 ^ hi32) & 0x00FFFFFFu) == 0) {
++		store_bc1_solid(block, (uint8_t)lo32, (uint8_t)(lo32 >> 8), (uint8_t)(lo32 >> 16));
++		return;
++	}
++
++	int lr = (int)(lo32 & 0xff), lg = (int)((lo32 >> 8) & 0xff), lb = (int)((lo32 >> 16) & 0xff);
++	int hr = (int)(hi32 & 0xff), hg = (int)((hi32 >> 8) & 0xff), hb = (int)((hi32 >> 16) & 0xff);
++	int dr = hr - lr, dg = hg - lg, db = hb - lb;
++
++	/* Deinterleave R, G, B into 16-bit lanes (reused for both correlation and least-squares refine) */
++	const __m128i shuf_r0 = _mm_setr_epi8(0, -1, 4, -1, 8, -1, 12, -1, -1, -1, -1, -1, -1, -1, -1, -1);
++	const __m128i shuf_r1 = _mm_setr_epi8(-1, -1, -1, -1, -1, -1, -1, -1, 0, -1, 4, -1, 8, -1, 12, -1);
++	const __m128i shuf_g0 = _mm_setr_epi8(1, -1, 5, -1, 9, -1, 13, -1, -1, -1, -1, -1, -1, -1, -1, -1);
++	const __m128i shuf_g1 = _mm_setr_epi8(-1, -1, -1, -1, -1, -1, -1, -1, 1, -1, 5, -1, 9, -1, 13, -1);
++	const __m128i shuf_b0 = _mm_setr_epi8(2, -1, 6, -1, 10, -1, 14, -1, -1, -1, -1, -1, -1, -1, -1, -1);
++	const __m128i shuf_b1 = _mm_setr_epi8(-1, -1, -1, -1, -1, -1, -1, -1, 2, -1, 6, -1, 10, -1, 14, -1);
++
++	__m128i r01_u = _mm_or_si128(_mm_shuffle_epi8(p0, shuf_r0), _mm_shuffle_epi8(p1, shuf_r1));
++	__m128i r23_u = _mm_or_si128(_mm_shuffle_epi8(p2, shuf_r0), _mm_shuffle_epi8(p3, shuf_r1));
++	__m128i g01_u = _mm_or_si128(_mm_shuffle_epi8(p0, shuf_g0), _mm_shuffle_epi8(p1, shuf_g1));
++	__m128i g23_u = _mm_or_si128(_mm_shuffle_epi8(p2, shuf_g0), _mm_shuffle_epi8(p3, shuf_g1));
++	__m128i b01_u = _mm_or_si128(_mm_shuffle_epi8(p0, shuf_b0), _mm_shuffle_epi8(p1, shuf_b1));
++	__m128i b23_u = _mm_or_si128(_mm_shuffle_epi8(p2, shuf_b0), _mm_shuffle_epi8(p3, shuf_b1));
++
++	__m128i r01 = _mm_sub_epi16(r01_u, _mm_set1_epi16((int16_t)((lr + hr) >> 1)));
++	__m128i r23 = _mm_sub_epi16(r23_u, _mm_set1_epi16((int16_t)((lr + hr) >> 1)));
++	__m128i g01 = _mm_sub_epi16(g01_u, _mm_set1_epi16((int16_t)((lg + hg) >> 1)));
++	__m128i g23 = _mm_sub_epi16(g23_u, _mm_set1_epi16((int16_t)((lg + hg) >> 1)));
++	__m128i b01 = _mm_sub_epi16(b01_u, _mm_set1_epi16((int16_t)((lb + hb) >> 1)));
++	__m128i b23 = _mm_sub_epi16(b23_u, _mm_set1_epi16((int16_t)((lb + hb) >> 1)));
++
++	int e0r = hr - (dr >> 4), e0g = hg - (dg >> 4), e0b = hb - (db >> 4);
++	int e1r = lr + (dr >> 4), e1g = lg + (dg >> 4), e1b = lb + (db >> 4);
++
++	if (dg >= dr && dg >= db) {
++		__m128i rg = _mm_add_epi32(_mm_madd_epi16(r01, g01), _mm_madd_epi16(r23, g23));
++		__m128i gb = _mm_add_epi32(_mm_madd_epi16(g01, b01), _mm_madd_epi16(g23, b23));
++		__m128i s = _mm_hadd_epi32(_mm_hadd_epi32(rg, gb), _mm_setzero_si128());
++		if (_mm_cvtsi128_si32(s) < 0) { int t = e0r; e0r = e1r; e1r = t; }
++		if (_mm_extract_epi32(s, 1) < 0) { int t = e0b; e0b = e1b; e1b = t; }
++	} else if (dr >= db) {
++		__m128i rg = _mm_add_epi32(_mm_madd_epi16(r01, g01), _mm_madd_epi16(r23, g23));
++		__m128i rb = _mm_add_epi32(_mm_madd_epi16(r01, b01), _mm_madd_epi16(r23, b23));
++		__m128i s = _mm_hadd_epi32(_mm_hadd_epi32(rg, rb), _mm_setzero_si128());
++		if (_mm_cvtsi128_si32(s) < 0) { int t = e0g; e0g = e1g; e1g = t; }
++		if (_mm_extract_epi32(s, 1) < 0) { int t = e0b; e0b = e1b; e1b = t; }
++	} else {
++		__m128i rb = _mm_add_epi32(_mm_madd_epi16(r01, b01), _mm_madd_epi16(r23, b23));
++		__m128i gb = _mm_add_epi32(_mm_madd_epi16(g01, b01), _mm_madd_epi16(g23, b23));
++		__m128i s = _mm_hadd_epi32(_mm_hadd_epi32(rb, gb), _mm_setzero_si128());
++		if (_mm_cvtsi128_si32(s) < 0) { int t = e0r; e0r = e1r; e1r = t; }
++		if (_mm_extract_epi32(s, 1) < 0) { int t = e0g; e0g = e1g; e1g = t; }
++	}
++
++	uint16_t c0 = pack565_rgb(e0r, e0g, e0b);
++	uint16_t c1 = pack565_rgb(e1r, e1g, e1b);
++	__m128i w01, w23;
++	uint32_t m0, m1, m2;
++	uint32_t packed = bc1_assign_opaque_sse41_vecs(p0, p1, p2, p3, c0, c1, &w01, &w23, &m0, &m1, &m2);
++
++	/* Vectorized least-squares endpoint refinement using weights w = m0 + m1 + m2 in 0..3 */
++	if (c0 != c1) {
++		int p0_cnt = __builtin_popcount(m0);
++		int p1_cnt = __builtin_popcount(m1);
++		int p2_cnt = __builtin_popcount(m2);
++		int sw = p0_cnt + p1_cnt + p2_cnt;
++		int a = p0_cnt + 3 * p1_cnt + 5 * p2_cnt;
++		int b = 3 * sw - a;
++		int c = 144 - 6 * sw + a;
++		int det = a * c - b * b;
++		if (det != 0) {
++			__m128i ones = _mm_set1_epi16(1);
++			int sum_r = hsum_epi32(_mm_madd_epi16(_mm_add_epi16(r01_u, r23_u), ones));
++			int sum_g = hsum_epi32(_mm_madd_epi16(_mm_add_epi16(g01_u, g23_u), ones));
++			int sum_b = hsum_epi32(_mm_madd_epi16(_mm_add_epi16(b01_u, b23_u), ones));
++			int x0r = hsum_epi32(_mm_add_epi32(_mm_madd_epi16(w01, r01_u), _mm_madd_epi16(w23, r23_u)));
++			int x0g = hsum_epi32(_mm_add_epi32(_mm_madd_epi16(w01, g01_u), _mm_madd_epi16(w23, g23_u)));
++			int x0b = hsum_epi32(_mm_add_epi32(_mm_madd_epi16(w01, b01_u), _mm_madd_epi16(w23, b23_u)));
++			int x1r = 3 * sum_r - x0r;
++			int x1g = 3 * sum_g - x0g;
++			int x1b = 3 * sum_b - x0b;
++			float scale = 3.0f / (float)det;
++			int nr0 = clamp_int((int)((float)(x0r * c - x1r * b) * scale + 0.5f), 0, 255);
++			int ng0 = clamp_int((int)((float)(x0g * c - x1g * b) * scale + 0.5f), 0, 255);
++			int nb0 = clamp_int((int)((float)(x0b * c - x1b * b) * scale + 0.5f), 0, 255);
++			int nr1 = clamp_int((int)((float)(x1r * a - x0r * b) * scale + 0.5f), 0, 255);
++			int ng1 = clamp_int((int)((float)(x1g * a - x0g * b) * scale + 0.5f), 0, 255);
++			int nb1 = clamp_int((int)((float)(x1b * a - x0b * b) * scale + 0.5f), 0, 255);
++			uint16_t r0 = pack565_rgb(nr0, ng0, nb0);
++			uint16_t r1 = pack565_rgb(nr1, ng1, nb1);
++			if (r0 != c0 || r1 != c1) {
++				c0 = r0;
++				c1 = r1;
++				packed = bc1_assign_opaque_sse41_vecs(p0, p1, p2, p3, c0, c1, NULL, NULL, NULL, NULL, NULL);
++			}
++		}
++	}
++
++	if (c0 < c1) {
++		uint16_t t = c0;
++		c0 = c1;
++		c1 = t;
++		packed ^= 0x55555555u;
++	} else if (c0 == c1) {
++		packed = 0;
++	}
++	store_bc1_raw(block, c0, c1, packed);
++}
++#endif
++
++static void bc1_encode_opaque_scalar(const uint8_t rgba[16][4], uint8_t block[8])
++{
++	int lr = 255, lg = 255, lb = 255;
++	int hr = 0, hg = 0, hb = 0;
++	for (int i = 0; i < 16; i++) {
++		int r = rgba[i][0], g = rgba[i][1], b = rgba[i][2];
++		if (r < lr) lr = r;
++		if (r > hr) hr = r;
++		if (g < lg) lg = g;
++		if (g > hg) hg = g;
++		if (b < lb) lb = b;
++		if (b > hb) hb = b;
++	}
++	if (lr == hr && lg == hg && lb == hb) {
++		store_bc1_solid(block, (uint8_t)lr, (uint8_t)lg, (uint8_t)lb);
++		return;
++	}
++	int dr = hr - lr, dg = hg - lg, db = hb - lb;
++	int mr = (lr + hr) >> 1, mg = (lg + hg) >> 1, mb = (lb + hb) >> 1;
++	int e0r = hr - (dr >> 4), e0g = hg - (dg >> 4), e0b = hb - (db >> 4);
++	int e1r = lr + (dr >> 4), e1g = lg + (dg >> 4), e1b = lb + (db >> 4);
++	if (dg >= dr && dg >= db) {
++		int s_rg = 0, s_gb = 0;
++		for (int i = 0; i < 16; i++) {
++			int g = rgba[i][1] - mg;
++			s_rg += (rgba[i][0] - mr) * g;
++			s_gb += g * (rgba[i][2] - mb);
++		}
++		if (s_rg < 0) { int t = e0r; e0r = e1r; e1r = t; }
++		if (s_gb < 0) { int t = e0b; e0b = e1b; e1b = t; }
++	} else if (dr >= db) {
++		int s_rg = 0, s_rb = 0;
++		for (int i = 0; i < 16; i++) {
++			int r = rgba[i][0] - mr;
++			s_rg += r * (rgba[i][1] - mg);
++			s_rb += r * (rgba[i][2] - mb);
++		}
++		if (s_rg < 0) { int t = e0g; e0g = e1g; e1g = t; }
++		if (s_rb < 0) { int t = e0b; e0b = e1b; e1b = t; }
++	} else {
++		int s_rb = 0, s_gb = 0;
++		for (int i = 0; i < 16; i++) {
++			int b = rgba[i][2] - mb;
++			s_rb += (rgba[i][0] - mr) * b;
++			s_gb += (rgba[i][1] - mg) * b;
++		}
++		if (s_rb < 0) { int t = e0r; e0r = e1r; e1r = t; }
++		if (s_gb < 0) { int t = e0g; e0g = e1g; e1g = t; }
++	}
++	uint16_t c0 = pack565_rgb(e0r, e0g, e0b);
++	uint16_t c1 = pack565_rgb(e1r, e1g, e1b);
++	uint32_t packed = bc1_assign_opaque_scalar(rgba, c0, c1);
++	uint16_t r0, r1;
++	if (c0 != c1 && bc1_refine_opaque(rgba, packed, &r0, &r1) && (r0 != c0 || r1 != c1)) {
++		c0 = r0;
++		c1 = r1;
++		packed = bc1_assign_opaque_scalar(rgba, c0, c1);
++	}
++	if (c0 < c1) {
++		uint16_t t = c0;
++		c0 = c1;
++		c1 = t;
++		packed ^= 0x55555555u;
++	} else if (c0 == c1) {
++		packed = 0;
++	}
++	store_bc1_raw(block, c0, c1, packed);
++}
++
++/* Punch-through (1-bit alpha) BC1 encoder: 3-color mode when any pixel has alpha < 128 */
++static uint32_t bc1_assign_alpha1(const uint8_t rgba[16][4], uint32_t used_mask, uint16_t c0, uint16_t c1)
++{
++	static const uint32_t three_levels[3] = {1, 2, 0};
++	int p0r, p0g, p0b, p1r, p1g, p1b;
++	unpack565(c0, &p0r, &p0g, &p0b);
++	unpack565(c1, &p1r, &p1g, &p1b);
++	int dr = p0r - p1r, dg = p0g - p1g, db = p0b - p1b;
++	int len = dr * dr + dg * dg + db * db;
++	int base = p1r * dr + p1g * dg + p1b * db;
++	int th0 = base + len / 4;
++	int th1 = base + (3 * len) / 4;
++	uint32_t packed = 0;
++	for (int i = 0; i < 16; i++) {
++		uint32_t e;
++		if (!((used_mask >> i) & 1u)) {
++			e = 3u;
++		} else if (!len) {
++			e = 0u;
++		} else {
++			int dot = rgba[i][0] * dr + rgba[i][1] * dg + rgba[i][2] * db;
++			e = three_levels[(dot > th0) + (dot > th1)];
++		}
++		packed |= e << (2 * i);
++	}
++	return packed;
++}
++
++static bool bc1_refine_alpha1(const uint8_t rgba[16][4], uint32_t used_mask, uint32_t packed, uint16_t *out_c0, uint16_t *out_c1)
++{
++	static const uint8_t w_table[4] = {2, 0, 1, 0};
++	int a = 0, b = 0, c = 0;
++	int x0r = 0, x0g = 0, x0b = 0;
++	int x1r = 0, x1g = 0, x1b = 0;
++	for (int i = 0; i < 16; i++) {
++		if (!((used_mask >> i) & 1u))
++			continue;
++		int w = w_table[(packed >> (2 * i)) & 3u];
++		int iw = 2 - w;
++		a += w * w;
++		b += w * iw;
++		c += iw * iw;
++		int r = rgba[i][0], g = rgba[i][1], bl = rgba[i][2];
++		x0r += w * r;
++		x0g += w * g;
++		x0b += w * bl;
++		x1r += iw * r;
++		x1g += iw * g;
++		x1b += iw * bl;
++	}
++	int det = a * c - b * b;
++	if (det == 0)
++		return false;
++	float scale = 2.0f / (float)det;
++	int r0 = clamp_int((int)((float)(x0r * c - x1r * b) * scale + 0.5f), 0, 255);
++	int g0 = clamp_int((int)((float)(x0g * c - x1g * b) * scale + 0.5f), 0, 255);
++	int b0 = clamp_int((int)((float)(x0b * c - x1b * b) * scale + 0.5f), 0, 255);
++	int r1 = clamp_int((int)((float)(x1r * a - x0r * b) * scale + 0.5f), 0, 255);
++	int g1 = clamp_int((int)((float)(x1g * a - x0g * b) * scale + 0.5f), 0, 255);
++	int b1 = clamp_int((int)((float)(x1b * a - x0b * b) * scale + 0.5f), 0, 255);
++	*out_c0 = pack565_rgb(r0, g0, b0);
++	*out_c1 = pack565_rgb(r1, g1, b1);
++	return true;
++}
++
++static void bc1_encode_alpha1(const uint8_t rgba[16][4], uint8_t block[8], bool use_sse41)
++{
++	uint32_t used_mask = 0;
++	int lr = 255, lg = 255, lb = 255;
++	int hr = 0, hg = 0, hb = 0;
++	for (int i = 0; i < 16; i++) {
++		if (rgba[i][3] < 128)
++			continue;
++		used_mask |= 1u << i;
++		int r = rgba[i][0], g = rgba[i][1], b = rgba[i][2];
++		if (r < lr) lr = r;
++		if (r > hr) hr = r;
++		if (g < lg) lg = g;
++		if (g > hg) hg = g;
++		if (b < lb) lb = b;
++		if (b > hb) hb = b;
++	}
++	if (used_mask == 0xFFFFu) {
++#if defined(__x86_64__)
++		if (use_sse41) {
++			bc1_encode_opaque_sse41(rgba, block);
++			return;
++		}
++#endif
++		(void)use_sse41;
++		bc1_encode_opaque_scalar(rgba, block);
++		return;
++	}
++	if (used_mask == 0) {
++		store_bc1_raw(block, 0, 0, 0xFFFFFFFFu);
++		return;
++	}
++	uint16_t c0, c1;
++	uint32_t packed;
++	if (lr == hr && lg == hg && lb == hb) {
++		c0 = pack565_rgb(lr, lg, lb);
++		c1 = c0;
++		packed = bc1_assign_alpha1(rgba, used_mask, c0, c1);
++	} else {
++		int dr = hr - lr, dg = hg - lg, db = hb - lb;
++		int mr = (lr + hr) >> 1, mg = (lg + hg) >> 1, mb = (lb + hb) >> 1;
++		int e0r = hr - (dr >> 4), e0g = hg - (dg >> 4), e0b = hb - (db >> 4);
++		int e1r = lr + (dr >> 4), e1g = lg + (dg >> 4), e1b = lb + (db >> 4);
++		if (dg >= dr && dg >= db) {
++			int s_rg = 0, s_gb = 0;
++			for (int i = 0; i < 16; i++) {
++				if (!((used_mask >> i) & 1u))
++					continue;
++				int g = rgba[i][1] - mg;
++				s_rg += (rgba[i][0] - mr) * g;
++				s_gb += g * (rgba[i][2] - mb);
++			}
++			if (s_rg < 0) { int t = e0r; e0r = e1r; e1r = t; }
++			if (s_gb < 0) { int t = e0b; e0b = e1b; e1b = t; }
++		} else if (dr >= db) {
++			int s_rg = 0, s_rb = 0;
++			for (int i = 0; i < 16; i++) {
++				if (!((used_mask >> i) & 1u))
++					continue;
++				int r = rgba[i][0] - mr;
++				s_rg += r * (rgba[i][1] - mg);
++				s_rb += r * (rgba[i][2] - mb);
++			}
++			if (s_rg < 0) { int t = e0g; e0g = e1g; e1g = t; }
++			if (s_rb < 0) { int t = e0b; e0b = e1b; e1b = t; }
++		} else {
++			int s_rb = 0, s_gb = 0;
++			for (int i = 0; i < 16; i++) {
++				if (!((used_mask >> i) & 1u))
++					continue;
++				int b = rgba[i][2] - mb;
++				s_rb += (rgba[i][0] - mr) * b;
++				s_gb += (rgba[i][1] - mg) * b;
++			}
++			if (s_rb < 0) { int t = e0r; e0r = e1r; e1r = t; }
++			if (s_gb < 0) { int t = e0g; e0g = e1g; e1g = t; }
++		}
++		c0 = pack565_rgb(e0r, e0g, e0b);
++		c1 = pack565_rgb(e1r, e1g, e1b);
++		packed = bc1_assign_alpha1(rgba, used_mask, c0, c1);
++		uint16_t r0, r1;
++		if (c0 != c1 && bc1_refine_alpha1(rgba, used_mask, packed, &r0, &r1) && (r0 != c0 || r1 != c1)) {
++			c0 = r0;
++			c1 = r1;
++			packed = bc1_assign_alpha1(rgba, used_mask, c0, c1);
++		}
++	}
++	/* three-color mode needs c0 <= c1; swapping endpoints swaps indices 0 and 1 only */
++	if (c0 > c1) {
++		uint16_t t = c0;
++		c0 = c1;
++		c1 = t;
++		packed ^= (~(packed >> 1)) & 0x55555555u;
++	}
++	store_bc1_raw(block, c0, c1, packed);
++}
++
++static inline bool cpu_has_sse41(void)
++{
++#if defined(__x86_64__)
++	static atomic_int cached = -1;
++	int v = atomic_load_explicit(&cached, memory_order_relaxed);
++	if (v == -1) {
++		v = __builtin_cpu_supports("sse4.1") ? 1 : 0;
++		atomic_store_explicit(&cached, v, memory_order_relaxed);
++	}
++	return v != 0;
++#else
++	return false;
++#endif
++}
++
++void bc1_encode(const uint8_t rgba[16][4], uint8_t block[8], bool transparent_black)
++{
++	ensure_tables();
++	bool sse41 = cpu_has_sse41();
++	if (transparent_black) {
++		bc1_encode_alpha1(rgba, block, sse41);
++		return;
++	}
++#if defined(__x86_64__)
++	if (sse41) {
++		bc1_encode_opaque_sse41(rgba, block);
++		return;
++	}
++#endif
++	bc1_encode_opaque_scalar(rgba, block);
++}
++
++/* BC4: 8-bit values, or -127..127 when signed (division-free via exact 24-bit reciprocal) */
++
++static const uint8_t bc4_remap[8] = {1, 7, 6, 5, 4, 3, 2, 0};
++
++static inline void store_bc4(uint8_t block[8], int hi, int lo, uint64_t packed)
++{
++	block[0] = (uint8_t)hi;
++	block[1] = (uint8_t)lo;
++	block[2] = (uint8_t)(packed & 0xff);
++	block[3] = (uint8_t)((packed >> 8) & 0xff);
++	block[4] = (uint8_t)((packed >> 16) & 0xff);
++	block[5] = (uint8_t)((packed >> 24) & 0xff);
++	block[6] = (uint8_t)((packed >> 32) & 0xff);
++	block[7] = (uint8_t)((packed >> 40) & 0xff);
++}
++
++void bc4_encode(const int value[16], uint8_t block[8], bool is_signed)
++{
++	ensure_tables();
++	int lo = value[0], hi = value[0];
++	for (int i = 1; i < 16; i++) {
++		if (value[i] < lo) lo = value[i];
++		if (value[i] > hi) hi = value[i];
++	}
++	uint64_t packed = 0;
++	if (hi != lo) {
++		uint32_t range = (uint32_t)(hi - lo);
++		uint32_t mult = bc4_inv[range];
++		for (int i = 0; i < 16; i++) {
++			uint32_t pos = (((uint32_t)(value[i] - lo) * 14u + range) * mult) >> 24;
++			packed |= (uint64_t)bc4_remap[pos] << (3 * i);
++		}
++	}
++	store_bc4(block, hi, lo, packed);
++	(void)is_signed;
++}
++
++static inline void eac8_to_bc4(const uint8_t source[8], uint8_t block[8])
++{
++	uint64_t b = load_be64(source);
++	int base = (int)(b >> 56);
++	int multiplier = (int)((b >> 52) & 0xf);
++	if (multiplier == 0) {
++		store_bc4(block, base, base, 0);
++		return;
++	}
++	const int *modifiers = eac_modifiers[(b >> 48) & 0xf];
++	uint8_t lut[8];
++	for (int k = 0; k < 8; k++)
++		lut[k] = clamp_u8(base + modifiers[k] * multiplier);
++	uint8_t alpha[16];
++	uint64_t idx = b << 16;
++	int lo = 255, hi = 0;
++	for (int x = 0; x < 4; x++) {
++		for (int y = 0; y < 4; y++) {
++			uint8_t v = lut[idx >> 61];
++			idx <<= 3;
++			alpha[y * 4 + x] = v;
++			if (v < lo) lo = v;
++			if (v > hi) hi = v;
++		}
++	}
++	uint64_t packed = 0;
++	if (hi != lo) {
++		uint32_t range = (uint32_t)(hi - lo);
++		uint32_t mult = bc4_inv[range];
++		for (int i = 0; i < 16; i++) {
++			uint32_t pos = (((uint32_t)(alpha[i] - lo) * 14u + range) * mult) >> 24;
++			packed |= (uint64_t)bc4_remap[pos] << (3 * i);
++		}
++	}
++	store_bc4(block, hi, lo, packed);
++}
++
++static inline void r11_to_bc4(const uint8_t source[8], uint8_t block[8], bool is_signed)
++{
++	uint64_t b = load_be64(source);
++	int base = (int)(b >> 56);
++	int multiplier = (int)((b >> 52) & 0xf);
++	const int *modifiers = eac_modifiers[(b >> 48) & 0xf];
++	int lut[8];
++	int scale = multiplier ? multiplier * 8 : 1;
++	if (is_signed) {
++		base = base >= 128 ? (base == 128 ? -127 : base - 256) : base;
++		int base8 = base * 8;
++		for (int k = 0; k < 8; k++) {
++			int v = clamp_int(base8 + modifiers[k] * scale, -1023, 1023);
++			lut[k] = (v * 127 + (v >= 0 ? 511 : -511)) / 1023;
++		}
++	} else {
++		int base8 = base * 8 + 4;
++		for (int k = 0; k < 8; k++) {
++			int v = clamp_int(base8 + modifiers[k] * scale, 0, 2047);
++			lut[k] = (v * 255 + 1023) / 2047;
++		}
++	}
++	int value[16];
++	uint64_t idx = b << 16;
++	int lo = 1024, hi = -1024;
++	for (int x = 0; x < 4; x++) {
++		for (int y = 0; y < 4; y++) {
++			int v = lut[idx >> 61];
++			idx <<= 3;
++			value[y * 4 + x] = v;
++			if (v < lo) lo = v;
++			if (v > hi) hi = v;
++		}
++	}
++	uint64_t packed = 0;
++	if (hi != lo) {
++		uint32_t range = (uint32_t)(hi - lo);
++		uint32_t mult = bc4_inv[range];
++		for (int i = 0; i < 16; i++) {
++			uint32_t pos = (((uint32_t)(value[i] - lo) * 14u + range) * mult) >> 24;
++			packed |= (uint64_t)bc4_remap[pos] << (3 * i);
++		}
++	}
++	store_bc4(block, hi, lo, packed);
++}
++
++void etc2_transcode_blocks(enum etc2_kind kind, uint8_t *blocks, size_t count)
++{
++	ensure_tables();
++	bool sse41 = cpu_has_sse41();
++	uint8_t rgba[16][4];
++	switch (kind) {
++		case ETC2_KIND_RGB8:
++#if defined(__x86_64__)
++			if (sse41) {
++				for (size_t i = 0; i < count; i++, blocks += 8) {
++					etc2_decode_rgb(blocks, rgba, false);
++					bc1_encode_opaque_sse41(rgba, blocks);
++				}
++				return;
++			}
++#endif
++			for (size_t i = 0; i < count; i++, blocks += 8) {
++				etc2_decode_rgb(blocks, rgba, false);
++				bc1_encode_opaque_scalar(rgba, blocks);
++			}
++			return;
++		case ETC2_KIND_RGB8A1:
++			for (size_t i = 0; i < count; i++, blocks += 8) {
++				etc2_decode_rgb(blocks, rgba, true);
++				bc1_encode_alpha1(rgba, blocks, sse41);
++			}
++			return;
++		case ETC2_KIND_RGBA8:
++#if defined(__x86_64__)
++			if (sse41) {
++				for (size_t i = 0; i < count; i++, blocks += 16) {
++					eac8_to_bc4(blocks, blocks);
++					etc2_decode_rgb(blocks + 8, rgba, false);
++					bc1_encode_opaque_sse41(rgba, blocks + 8);
++				}
++				return;
++			}
++#endif
++			for (size_t i = 0; i < count; i++, blocks += 16) {
++				eac8_to_bc4(blocks, blocks);
++				etc2_decode_rgb(blocks + 8, rgba, false);
++				bc1_encode_opaque_scalar(rgba, blocks + 8);
++			}
++			return;
++		case ETC2_KIND_R11:
++			for (size_t i = 0; i < count; i++, blocks += 8)
++				r11_to_bc4(blocks, blocks, false);
++			return;
++		case ETC2_KIND_R11_SIGNED:
++			for (size_t i = 0; i < count; i++, blocks += 8)
++				r11_to_bc4(blocks, blocks, true);
++			return;
++		case ETC2_KIND_RG11:
++			for (size_t i = 0; i < count; i++, blocks += 16) {
++				r11_to_bc4(blocks, blocks, false);
++				r11_to_bc4(blocks + 8, blocks + 8, false);
++			}
++			return;
++		case ETC2_KIND_RG11_SIGNED:
++			for (size_t i = 0; i < count; i++, blocks += 16) {
++				r11_to_bc4(blocks, blocks, true);
++				r11_to_bc4(blocks + 8, blocks + 8, true);
++			}
++			return;
++	}
++}
+diff --git a/src/libandroid/etc2_transcode.h b/src/libandroid/etc2_transcode.h
+new file mode 100644
+index 00000000..d38fcb81
+--- /dev/null
++++ b/src/libandroid/etc2_transcode.h
+@@ -0,0 +1,31 @@
++#ifndef ETC2_TRANSCODE_H
++#define ETC2_TRANSCODE_H
++
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++
++/* ETC2 and EAC block formats and the BC format of the same block size each becomes */
++enum etc2_kind {
++	ETC2_KIND_RGB8,          /* -> BC1 */
++	ETC2_KIND_RGB8A1,        /* -> BC1 with transparency */
++	ETC2_KIND_RGBA8,         /* -> BC3 */
++	ETC2_KIND_R11,           /* -> BC4 */
++	ETC2_KIND_R11_SIGNED,    /* -> BC4 signed */
++	ETC2_KIND_RG11,          /* -> BC5 */
++	ETC2_KIND_RG11_SIGNED,   /* -> BC5 signed */
++};
++
++size_t etc2_block_bytes(enum etc2_kind kind);
++
++/* Rewrites count blocks in place; ETC2/EAC blocks and their BC counterparts have the same size. */
++void etc2_transcode_blocks(enum etc2_kind kind, uint8_t *blocks, size_t count);
++
++/* Decoders and encoders, pixels in row-major order (index y * 4 + x). */
++void etc2_decode_rgb(const uint8_t block[8], uint8_t rgba[16][4], bool punchthrough);
++void etc2_decode_eac8(const uint8_t block[8], uint8_t alpha[16]);
++void etc2_decode_r11(const uint8_t block[8], int value[16], bool is_signed);
++void bc1_encode(const uint8_t rgba[16][4], uint8_t block[8], bool transparent_black);
++void bc4_encode(const int value[16], uint8_t block[8], bool is_signed);
++
++#endif
+diff --git a/src/libandroid/vulkan_etc2.c b/src/libandroid/vulkan_etc2.c
+new file mode 100644
+index 00000000..abfd94a3
+--- /dev/null
++++ b/src/libandroid/vulkan_etc2.c
+@@ -0,0 +1,1223 @@
++/* ETC2 and EAC textures on Vulkan drivers without them (desktop GPUs). Every Android Vulkan driver
++ * has ETC2, and apps that don't find it fall back to uncompressed textures: Roblox then keeps its
++ * textures as RGBA8, about four times the video memory of ETC2, and asks its CDN for texture packs
++ * in a format the CDN has none of. Here the device reports ETC2, ETC2 images are created in the BC
++ * format with the same block size and byte layout, and the blocks a command buffer uploads into
++ * them are rewritten as BC blocks, in the app's staging buffer, when it is submitted.
++ * ATL_VK_ETC2=0 turns this off. */
++
++#include <glib.h>
++#include <stdatomic.h>
++#include <stdbool.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/resource.h>
++#include <unistd.h>
++
++#if defined(__x86_64__)
++#include <smmintrin.h>
++#endif
++
++#include "etc2_transcode.h"
++#include "vulkan_etc2.h"
++
++struct device_info {
++	VkPhysicalDevice physical_device;
++	bool emulates;
++	VkPhysicalDeviceMemoryProperties memory_properties;
++	VkDeviceSize atom_size;
++	PFN_vkMapMemory map_memory;
++	PFN_vkUnmapMemory unmap_memory;
++	PFN_vkFlushMappedMemoryRanges flush_mapped_memory_ranges;
++};
++
++struct image_info {
++	VkDevice device;
++	enum etc2_kind kind;
++};
++
++struct buffer_binding {
++	VkDevice device;
++	VkDeviceMemory memory;
++	VkDeviceSize offset;
++};
++
++struct memory_info {
++	VkDevice device;
++	bool coherent;
++	VkDeviceSize size;
++	void *mapped; /* what vkMapMemory returned for map_offset, map_size bytes */
++	VkDeviceSize map_offset, map_size;
++	bool app_mapped;
++	uint32_t temp_maps; /* active transcode_command_buffers holding a temporary mapping */
++};
++
++struct cmd_info {
++	VkDevice device;
++	VkCommandPool pool;
++};
++
++struct upload {
++	VkBuffer buffer;
++	VkDeviceSize offset;
++	VkDeviceSize row_pitch, slice_pitch;
++	uint32_t blocks_per_row, rows, slices;
++	enum etc2_kind kind;
++};
++
++/* Lock order: mapping_lock ALWAYS before lock. Never acquire mapping_lock while holding lock. */
++static GMutex lock;
++/* Held for reading while mapped memory is rewritten, and for writing by map/unmap/free/destroy_device
++ * so the app cannot double-map, unmap, or free memory while a submit is transcoding it. */
++static GRWLock mapping_lock;
++static GMutex pnext_patch_lock;
++static atomic_int emulated_devices;
++static GHashTable *devices_checked; /* VkPhysicalDevice -> 1 (no emulation) or 2 (emulation) */
++static GHashTable *devices;         /* VkDevice -> struct device_info */
++static GHashTable *images;          /* VkImage -> struct image_info */
++static GHashTable *buffers;         /* VkBuffer -> struct buffer_binding */
++static GHashTable *memories;        /* VkDeviceMemory -> struct memory_info */
++static GHashTable *cmd_buffers;     /* VkCommandBuffer -> struct cmd_info */
++static GHashTable *pending;         /* VkCommandBuffer -> GArray of struct upload */
++
++static int kind_of(VkFormat format)
++{
++	switch ((int)format) {
++		case VK_FORMAT_ETC2_R8G8B8_UNORM_BLOCK:
++		case VK_FORMAT_ETC2_R8G8B8_SRGB_BLOCK:
++			return ETC2_KIND_RGB8;
++		case VK_FORMAT_ETC2_R8G8B8A1_UNORM_BLOCK:
++		case VK_FORMAT_ETC2_R8G8B8A1_SRGB_BLOCK:
++			return ETC2_KIND_RGB8A1;
++		case VK_FORMAT_ETC2_R8G8B8A8_UNORM_BLOCK:
++		case VK_FORMAT_ETC2_R8G8B8A8_SRGB_BLOCK:
++			return ETC2_KIND_RGBA8;
++		case VK_FORMAT_EAC_R11_UNORM_BLOCK:
++			return ETC2_KIND_R11;
++		case VK_FORMAT_EAC_R11_SNORM_BLOCK:
++			return ETC2_KIND_R11_SIGNED;
++		case VK_FORMAT_EAC_R11G11_UNORM_BLOCK:
++			return ETC2_KIND_RG11;
++		case VK_FORMAT_EAC_R11G11_SNORM_BLOCK:
++			return ETC2_KIND_RG11_SIGNED;
++		default:
++			return -1;
++	}
++}
++
++static VkFormat bc_format(VkFormat format)
++{
++	switch ((int)format) {
++		case VK_FORMAT_ETC2_R8G8B8_UNORM_BLOCK:
++			return VK_FORMAT_BC1_RGB_UNORM_BLOCK;
++		case VK_FORMAT_ETC2_R8G8B8_SRGB_BLOCK:
++			return VK_FORMAT_BC1_RGB_SRGB_BLOCK;
++		case VK_FORMAT_ETC2_R8G8B8A1_UNORM_BLOCK:
++			return VK_FORMAT_BC1_RGBA_UNORM_BLOCK;
++		case VK_FORMAT_ETC2_R8G8B8A1_SRGB_BLOCK:
++			return VK_FORMAT_BC1_RGBA_SRGB_BLOCK;
++		case VK_FORMAT_ETC2_R8G8B8A8_UNORM_BLOCK:
++			return VK_FORMAT_BC3_UNORM_BLOCK;
++		case VK_FORMAT_ETC2_R8G8B8A8_SRGB_BLOCK:
++			return VK_FORMAT_BC3_SRGB_BLOCK;
++		case VK_FORMAT_EAC_R11_UNORM_BLOCK:
++			return VK_FORMAT_BC4_UNORM_BLOCK;
++		case VK_FORMAT_EAC_R11_SNORM_BLOCK:
++			return VK_FORMAT_BC4_SNORM_BLOCK;
++		case VK_FORMAT_EAC_R11G11_UNORM_BLOCK:
++			return VK_FORMAT_BC5_UNORM_BLOCK;
++		case VK_FORMAT_EAC_R11G11_SNORM_BLOCK:
++			return VK_FORMAT_BC5_SNORM_BLOCK;
++		default:
++			return format;
++	}
++}
++
++static void init_tables(void)
++{
++	if (images)
++		return;
++	devices_checked = g_hash_table_new(g_direct_hash, g_direct_equal);
++	devices = g_hash_table_new_full(g_direct_hash, g_direct_equal, NULL, g_free);
++	images = g_hash_table_new_full(g_direct_hash, g_direct_equal, NULL, g_free);
++	buffers = g_hash_table_new_full(g_direct_hash, g_direct_equal, NULL, g_free);
++	memories = g_hash_table_new_full(g_direct_hash, g_direct_equal, NULL, g_free);
++	cmd_buffers = g_hash_table_new_full(g_direct_hash, g_direct_equal, NULL, g_free);
++	pending = g_hash_table_new_full(g_direct_hash, g_direct_equal, NULL, (GDestroyNotify)g_array_unref);
++}
++
++static bool has_emulated_devices(void)
++{
++	return atomic_load_explicit(&emulated_devices, memory_order_acquire) > 0;
++}
++
++/* caller must hold lock */
++static struct device_info *lookup_emulated_device(VkDevice device)
++{
++	if (!devices || !device)
++		return NULL;
++	struct device_info *dev = g_hash_table_lookup(devices, device);
++	return (dev && dev->emulates) ? dev : NULL;
++}
++
++/* emulate on devices that sample BC but not ETC2 */
++static bool emulates(VkPhysicalDevice physical_device)
++{
++	static int disabled = -1;
++	if (disabled == -1) {
++		const char *setting = getenv("ATL_VK_ETC2");
++		disabled = setting && !strcmp(setting, "0");
++	}
++	if (disabled)
++		return false;
++	g_mutex_lock(&lock);
++	init_tables();
++	int known = GPOINTER_TO_INT(g_hash_table_lookup(devices_checked, physical_device));
++	g_mutex_unlock(&lock);
++	if (!known) {
++		VkPhysicalDeviceFeatures features = {0};
++		vkGetPhysicalDeviceFeatures(physical_device, &features);
++		known = (!features.textureCompressionETC2 && features.textureCompressionBC) ? 2 : 1;
++		g_mutex_lock(&lock);
++		g_hash_table_insert(devices_checked, physical_device, GINT_TO_POINTER(known));
++		g_mutex_unlock(&lock);
++	}
++	return known == 2;
++}
++
++/* physical device queries */
++
++static PFN_vkGetPhysicalDeviceFeatures real_features;
++static PFN_vkGetPhysicalDeviceFeatures2 real_features2;
++static PFN_vkGetPhysicalDeviceFormatProperties real_format_properties;
++static PFN_vkGetPhysicalDeviceFormatProperties2 real_format_properties2;
++static PFN_vkGetPhysicalDeviceImageFormatProperties real_image_format_properties;
++static PFN_vkGetPhysicalDeviceImageFormatProperties2 real_image_format_properties2;
++
++static void VKAPI_CALL get_features(VkPhysicalDevice physical_device, VkPhysicalDeviceFeatures *features)
++{
++	real_features(physical_device, features);
++	if (emulates(physical_device))
++		features->textureCompressionETC2 = VK_TRUE;
++}
++
++static void VKAPI_CALL get_features2(VkPhysicalDevice physical_device, VkPhysicalDeviceFeatures2 *features)
++{
++	real_features2(physical_device, features);
++	if (emulates(physical_device))
++		features->features.textureCompressionETC2 = VK_TRUE;
++}
++
++static void VKAPI_CALL get_format_properties(VkPhysicalDevice physical_device, VkFormat format, VkFormatProperties *properties)
++{
++	real_format_properties(physical_device, emulates(physical_device) ? bc_format(format) : format, properties);
++}
++
++static void VKAPI_CALL get_format_properties2(VkPhysicalDevice physical_device, VkFormat format, VkFormatProperties2 *properties)
++{
++	real_format_properties2(physical_device, emulates(physical_device) ? bc_format(format) : format, properties);
++}
++
++static VkResult VKAPI_CALL get_image_format_properties(VkPhysicalDevice physical_device, VkFormat format, VkImageType type, VkImageTiling tiling,
++                                                       VkImageUsageFlags usage, VkImageCreateFlags flags, VkImageFormatProperties *properties)
++{
++	return real_image_format_properties(physical_device, emulates(physical_device) ? bc_format(format) : format, type, tiling, usage, flags, properties);
++}
++
++static VkResult VKAPI_CALL get_image_format_properties2(VkPhysicalDevice physical_device, const VkPhysicalDeviceImageFormatInfo2 *info, VkImageFormatProperties2 *properties)
++{
++	VkPhysicalDeviceImageFormatInfo2 mapped = *info;
++	if (emulates(physical_device))
++		mapped.format = bc_format(info->format);
++	return real_image_format_properties2(physical_device, &mapped, properties);
++}
++
++/* device creation & destruction */
++
++static PFN_vkMapMemory real_map_memory;
++static PFN_vkUnmapMemory real_unmap_memory;
++static PFN_vkDestroyDevice real_destroy_device;
++
++void atl_vk_etc2_device_features(VkPhysicalDevice physical_device, VkDeviceCreateInfo *info, struct atl_vk_etc2_device_features_state *state)
++{
++	memset(state, 0, sizeof(*state));
++	if (!emulates(physical_device))
++		return;
++	if (info->pEnabledFeatures && info->pEnabledFeatures->textureCompressionETC2) {
++		state->features_copy = *info->pEnabledFeatures;
++		state->features_copy.textureCompressionETC2 = VK_FALSE;
++		info->pEnabledFeatures = &state->features_copy;
++	}
++	/* If VkPhysicalDeviceFeatures2 is the head of pNext (the common Vulkan pattern), replace it
++	 * with a stack copy so caller memory is never modified. Only fall back to temporary in-place
++	 * patching if it appears deeper in an opaque pNext chain. */
++	const VkBaseInStructure *head = info->pNext;
++	if (head && head->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2 &&
++	    ((const VkPhysicalDeviceFeatures2 *)head)->features.textureCompressionETC2) {
++		state->features2_copy = *(const VkPhysicalDeviceFeatures2 *)head;
++		state->features2_copy.features.textureCompressionETC2 = VK_FALSE;
++		info->pNext = &state->features2_copy;
++		return;
++	}
++	for (const VkBaseInStructure *next = head ? head->pNext : NULL; next; next = next->pNext) {
++		if (next->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2 &&
++		    ((const VkPhysicalDeviceFeatures2 *)next)->features.textureCompressionETC2) {
++			g_mutex_lock(&pnext_patch_lock);
++			state->patched_features2 = (VkPhysicalDeviceFeatures2 *)next;
++			state->patched_features2->features.textureCompressionETC2 = VK_FALSE;
++			break;
++		}
++	}
++}
++
++void atl_vk_etc2_device_features_restore(struct atl_vk_etc2_device_features_state *state)
++{
++	if (state->patched_features2) {
++		state->patched_features2->features.textureCompressionETC2 = VK_TRUE;
++		state->patched_features2 = NULL;
++		g_mutex_unlock(&pnext_patch_lock);
++	}
++}
++
++void atl_vk_etc2_device_created(VkPhysicalDevice physical_device, VkDevice device)
++{
++	if (!device || !emulates(physical_device))
++		return;
++	struct device_info *dev = g_new0(struct device_info, 1);
++	dev->physical_device = physical_device;
++	dev->emulates = true;
++	vkGetPhysicalDeviceMemoryProperties(physical_device, &dev->memory_properties);
++	VkPhysicalDeviceProperties properties = {0};
++	vkGetPhysicalDeviceProperties(physical_device, &properties);
++	dev->atom_size = MAX(properties.limits.nonCoherentAtomSize, 1);
++	dev->map_memory = (PFN_vkMapMemory)vkGetDeviceProcAddr(device, "vkMapMemory");
++	dev->unmap_memory = (PFN_vkUnmapMemory)vkGetDeviceProcAddr(device, "vkUnmapMemory");
++	dev->flush_mapped_memory_ranges = (PFN_vkFlushMappedMemoryRanges)vkGetDeviceProcAddr(device, "vkFlushMappedMemoryRanges");
++	if (!dev->map_memory)
++		dev->map_memory = real_map_memory ? real_map_memory : vkMapMemory;
++	if (!dev->unmap_memory)
++		dev->unmap_memory = real_unmap_memory ? real_unmap_memory : vkUnmapMemory;
++	if (!dev->flush_mapped_memory_ranges)
++		dev->flush_mapped_memory_ranges = vkFlushMappedMemoryRanges;
++
++	g_mutex_lock(&lock);
++	init_tables();
++	struct device_info *existing = g_hash_table_lookup(devices, device);
++	bool was_emulated = existing && existing->emulates;
++	g_hash_table_insert(devices, device, dev);
++	if (!was_emulated)
++		atomic_fetch_add_explicit(&emulated_devices, 1, memory_order_release);
++	g_mutex_unlock(&lock);
++	fprintf(stderr, "ATL: Vulkan device lacks ETC2, ETC2 and EAC textures become BC textures\n");
++}
++
++void atl_vk_etc2_device_destroyed(VkDevice device)
++{
++	if (!device)
++		return;
++	g_rw_lock_writer_lock(&mapping_lock);
++	g_mutex_lock(&lock);
++	if (devices) {
++		struct device_info *dev = g_hash_table_lookup(devices, device);
++		if (dev) {
++			if (dev->emulates)
++				atomic_fetch_sub_explicit(&emulated_devices, 1, memory_order_release);
++			g_hash_table_remove(devices, device);
++		}
++		GHashTableIter iter;
++		gpointer key, val;
++		g_hash_table_iter_init(&iter, images);
++		while (g_hash_table_iter_next(&iter, &key, &val)) {
++			if (((struct image_info *)val)->device == device)
++				g_hash_table_iter_remove(&iter);
++		}
++		g_hash_table_iter_init(&iter, buffers);
++		while (g_hash_table_iter_next(&iter, &key, &val)) {
++			if (((struct buffer_binding *)val)->device == device)
++				g_hash_table_iter_remove(&iter);
++		}
++		g_hash_table_iter_init(&iter, memories);
++		while (g_hash_table_iter_next(&iter, &key, &val)) {
++			if (((struct memory_info *)val)->device == device)
++				g_hash_table_iter_remove(&iter);
++		}
++		g_hash_table_iter_init(&iter, cmd_buffers);
++		while (g_hash_table_iter_next(&iter, &key, &val)) {
++			if (((struct cmd_info *)val)->device == device) {
++				g_hash_table_remove(pending, key);
++				g_hash_table_iter_remove(&iter);
++			}
++		}
++		if (!has_emulated_devices())
++			g_hash_table_remove_all(pending);
++	}
++	g_mutex_unlock(&lock);
++	g_rw_lock_writer_unlock(&mapping_lock);
++}
++
++static void VKAPI_CALL destroy_device(VkDevice device, const VkAllocationCallbacks *allocator)
++{
++	atl_vk_etc2_device_destroyed(device);
++	real_destroy_device(device, allocator);
++}
++
++/* images */
++
++static PFN_vkCreateImage real_create_image;
++static PFN_vkDestroyImage real_destroy_image;
++static PFN_vkCreateImageView real_create_image_view;
++
++static VkResult VKAPI_CALL create_image(VkDevice device, const VkImageCreateInfo *info, const VkAllocationCallbacks *allocator, VkImage *image)
++{
++	if (!has_emulated_devices())
++		return real_create_image(device, info, allocator, image);
++	g_mutex_lock(&lock);
++	bool dev_emulates = lookup_emulated_device(device) != NULL;
++	g_mutex_unlock(&lock);
++	if (!dev_emulates)
++		return real_create_image(device, info, allocator, image);
++
++	int kind = kind_of(info->format);
++	if (kind < 0) {
++		VkResult result = real_create_image(device, info, allocator, image);
++		if (result == VK_SUCCESS && *image) {
++			/* Clear any stale entry if the driver recycled a VkImage handle */
++			g_mutex_lock(&lock);
++			g_hash_table_remove(images, *image);
++			g_mutex_unlock(&lock);
++		}
++		return result;
++	}
++
++	VkImageCreateInfo mapped = *info;
++	mapped.format = bc_format(info->format);
++
++	VkFormat stack_formats[16];
++	VkFormat *heap_formats = NULL;
++	VkImageFormatListCreateInfo list_copy;
++	VkImageFormatListCreateInfo *patched_list = NULL;
++	const VkFormat *saved_formats = NULL;
++
++	const VkBaseInStructure *head = info->pNext;
++	if (head && head->sType == VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO) {
++		const VkImageFormatListCreateInfo *orig = (const VkImageFormatListCreateInfo *)head;
++		if (orig->viewFormatCount > 0) {
++			VkFormat *dst = orig->viewFormatCount <= G_N_ELEMENTS(stack_formats)
++			                    ? stack_formats
++			                    : (heap_formats = g_new(VkFormat, orig->viewFormatCount));
++			for (uint32_t i = 0; i < orig->viewFormatCount; i++)
++				dst[i] = bc_format(orig->pViewFormats[i]);
++			list_copy = *orig;
++			list_copy.pViewFormats = dst;
++			mapped.pNext = &list_copy;
++		}
++	} else {
++		for (const VkBaseInStructure *next = head ? head->pNext : NULL; next; next = next->pNext) {
++			if (next->sType == VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO) {
++				const VkImageFormatListCreateInfo *orig = (const VkImageFormatListCreateInfo *)next;
++				bool needs_swap = false;
++				for (uint32_t i = 0; i < orig->viewFormatCount; i++) {
++					if (bc_format(orig->pViewFormats[i]) != orig->pViewFormats[i]) {
++						needs_swap = true;
++						break;
++					}
++				}
++				if (needs_swap) {
++					VkFormat *dst = orig->viewFormatCount <= G_N_ELEMENTS(stack_formats)
++					                    ? stack_formats
++					                    : (heap_formats = g_new(VkFormat, orig->viewFormatCount));
++					for (uint32_t i = 0; i < orig->viewFormatCount; i++)
++						dst[i] = bc_format(orig->pViewFormats[i]);
++					g_mutex_lock(&pnext_patch_lock);
++					patched_list = (VkImageFormatListCreateInfo *)orig;
++					saved_formats = patched_list->pViewFormats;
++					patched_list->pViewFormats = dst;
++				}
++				break;
++			}
++		}
++	}
++
++	VkResult result = real_create_image(device, &mapped, allocator, image);
++	if (patched_list) {
++		patched_list->pViewFormats = saved_formats;
++		g_mutex_unlock(&pnext_patch_lock);
++	}
++	g_free(heap_formats);
++
++	if (result == VK_SUCCESS && *image) {
++		struct image_info *entry = g_new(struct image_info, 1);
++		*entry = (struct image_info){device, kind};
++		g_mutex_lock(&lock);
++		g_hash_table_insert(images, *image, entry);
++		g_mutex_unlock(&lock);
++	}
++	return result;
++}
++
++static void VKAPI_CALL destroy_image(VkDevice device, VkImage image, const VkAllocationCallbacks *allocator)
++{
++	if (image && has_emulated_devices()) {
++		g_mutex_lock(&lock);
++		g_hash_table_remove(images, image);
++		g_mutex_unlock(&lock);
++	}
++	real_destroy_image(device, image, allocator);
++}
++
++static VkResult VKAPI_CALL create_image_view(VkDevice device, const VkImageViewCreateInfo *info, const VkAllocationCallbacks *allocator, VkImageView *view)
++{
++	if (!has_emulated_devices() || kind_of(info->format) < 0)
++		return real_create_image_view(device, info, allocator, view);
++	g_mutex_lock(&lock);
++	bool dev_emulates = lookup_emulated_device(device) != NULL;
++	g_mutex_unlock(&lock);
++	if (!dev_emulates)
++		return real_create_image_view(device, info, allocator, view);
++	VkImageViewCreateInfo mapped = *info;
++	mapped.format = bc_format(info->format);
++	return real_create_image_view(device, &mapped, allocator, view);
++}
++
++/* memory and buffers: where the staging data is for the CPU */
++
++static PFN_vkAllocateMemory real_allocate_memory;
++static PFN_vkFreeMemory real_free_memory;
++static PFN_vkBindBufferMemory real_bind_buffer_memory;
++static PFN_vkBindBufferMemory2 real_bind_buffer_memory2;
++static PFN_vkDestroyBuffer real_destroy_buffer;
++
++static VkResult VKAPI_CALL allocate_memory(VkDevice device, const VkMemoryAllocateInfo *info, const VkAllocationCallbacks *allocator, VkDeviceMemory *memory)
++{
++	VkResult result = real_allocate_memory(device, info, allocator, memory);
++	if (result != VK_SUCCESS || !*memory || !has_emulated_devices())
++		return result;
++	g_mutex_lock(&lock);
++	struct device_info *dev = lookup_emulated_device(device);
++	if (!dev || info->memoryTypeIndex >= dev->memory_properties.memoryTypeCount) {
++		g_mutex_unlock(&lock);
++		return result;
++	}
++	VkMemoryPropertyFlags flags = dev->memory_properties.memoryTypes[info->memoryTypeIndex].propertyFlags;
++	if (!(flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)) {
++		/* Clear any stale entry if the driver recycled a VkDeviceMemory handle */
++		g_hash_table_remove(memories, *memory);
++		g_mutex_unlock(&lock);
++		return result;
++	}
++	struct memory_info *entry = g_new0(struct memory_info, 1);
++	entry->device = device;
++	entry->coherent = (flags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0;
++	entry->size = info->allocationSize;
++	g_hash_table_insert(memories, *memory, entry);
++	g_mutex_unlock(&lock);
++	return result;
++}
++
++static void VKAPI_CALL free_memory(VkDevice device, VkDeviceMemory memory, const VkAllocationCallbacks *allocator)
++{
++	if (!memory || !has_emulated_devices()) {
++		real_free_memory(device, memory, allocator);
++		return;
++	}
++	g_rw_lock_writer_lock(&mapping_lock);
++	g_mutex_lock(&lock);
++	g_hash_table_remove(memories, memory);
++	g_mutex_unlock(&lock);
++	real_free_memory(device, memory, allocator);
++	g_rw_lock_writer_unlock(&mapping_lock);
++}
++
++static VkResult VKAPI_CALL map_memory(VkDevice device, VkDeviceMemory memory, VkDeviceSize offset, VkDeviceSize size, VkMemoryMapFlags flags, void **data)
++{
++	if (!has_emulated_devices())
++		return real_map_memory(device, memory, offset, size, flags, data);
++	/* Writer lock ensures no in-flight transcode holds a temporary mapping of this memory. */
++	g_rw_lock_writer_lock(&mapping_lock);
++	VkResult result = real_map_memory(device, memory, offset, size, flags, data);
++	if (result == VK_SUCCESS) {
++		g_mutex_lock(&lock);
++		struct memory_info *entry = g_hash_table_lookup(memories, memory);
++		if (entry) {
++			entry->mapped = *data;
++			entry->map_offset = offset;
++			entry->map_size = size == VK_WHOLE_SIZE ? (offset <= entry->size ? entry->size - offset : 0) : size;
++			entry->app_mapped = true;
++		}
++		g_mutex_unlock(&lock);
++	}
++	g_rw_lock_writer_unlock(&mapping_lock);
++	return result;
++}
++
++static void VKAPI_CALL unmap_memory(VkDevice device, VkDeviceMemory memory)
++{
++	if (!has_emulated_devices()) {
++		real_unmap_memory(device, memory);
++		return;
++	}
++	g_rw_lock_writer_lock(&mapping_lock);
++	g_mutex_lock(&lock);
++	struct memory_info *entry = g_hash_table_lookup(memories, memory);
++	if (entry) {
++		entry->mapped = NULL;
++		entry->map_offset = 0;
++		entry->map_size = 0;
++		entry->app_mapped = false;
++	}
++	g_mutex_unlock(&lock);
++	real_unmap_memory(device, memory);
++	g_rw_lock_writer_unlock(&mapping_lock);
++}
++
++static void remember_binding(VkDevice device, VkBuffer buffer, VkDeviceMemory memory, VkDeviceSize offset)
++{
++	struct buffer_binding *binding = g_new(struct buffer_binding, 1);
++	*binding = (struct buffer_binding){device, memory, offset};
++	g_mutex_lock(&lock);
++	if (lookup_emulated_device(device))
++		g_hash_table_insert(buffers, buffer, binding);
++	else
++		g_free(binding);
++	g_mutex_unlock(&lock);
++}
++
++static VkResult VKAPI_CALL bind_buffer_memory(VkDevice device, VkBuffer buffer, VkDeviceMemory memory, VkDeviceSize offset)
++{
++	VkResult result = real_bind_buffer_memory(device, buffer, memory, offset);
++	if (result == VK_SUCCESS && has_emulated_devices())
++		remember_binding(device, buffer, memory, offset);
++	return result;
++}
++
++static VkResult VKAPI_CALL bind_buffer_memory2(VkDevice device, uint32_t count, const VkBindBufferMemoryInfo *infos)
++{
++	VkResult result = real_bind_buffer_memory2(device, count, infos);
++	if (result == VK_SUCCESS && has_emulated_devices()) {
++		for (uint32_t i = 0; i < count; i++)
++			remember_binding(device, infos[i].buffer, infos[i].memory, infos[i].memoryOffset);
++	}
++	return result;
++}
++
++static void VKAPI_CALL destroy_buffer(VkDevice device, VkBuffer buffer, const VkAllocationCallbacks *allocator)
++{
++	if (buffer && has_emulated_devices()) {
++		g_mutex_lock(&lock);
++		g_hash_table_remove(buffers, buffer);
++		g_mutex_unlock(&lock);
++	}
++	real_destroy_buffer(device, buffer, allocator);
++}
++
++/* command buffers: uploads into ETC2 images wait for the submit */
++
++static PFN_vkCmdCopyBufferToImage real_copy_buffer_to_image;
++static PFN_vkCmdCopyBufferToImage2 real_copy_buffer_to_image2;
++static PFN_vkAllocateCommandBuffers real_allocate_command_buffers;
++static PFN_vkBeginCommandBuffer real_begin_command_buffer;
++static PFN_vkResetCommandBuffer real_reset_command_buffer;
++static PFN_vkFreeCommandBuffers real_free_command_buffers;
++static PFN_vkResetCommandPool real_reset_command_pool;
++static PFN_vkDestroyCommandPool real_destroy_command_pool;
++static PFN_vkCmdExecuteCommands real_execute_commands;
++static PFN_vkQueueSubmit real_queue_submit;
++static PFN_vkQueueSubmit2 real_queue_submit2;
++
++static void add_upload(VkCommandBuffer command_buffer, VkBuffer buffer, VkImage image, VkDeviceSize offset, uint32_t row_length,
++                       uint32_t image_height, VkExtent3D extent, uint32_t layers)
++{
++	if (!extent.width || !extent.height || !extent.depth || !layers)
++		return;
++	g_mutex_lock(&lock);
++	struct image_info *img = g_hash_table_lookup(images, image);
++	if (!img) {
++		g_mutex_unlock(&lock);
++		return;
++	}
++	enum etc2_kind kind = img->kind;
++	size_t block = etc2_block_bytes(kind);
++	struct upload upload = {
++		.buffer = buffer,
++		.offset = offset,
++		.blocks_per_row = (extent.width + 3) / 4,
++		.rows = (extent.height + 3) / 4,
++		.slices = extent.depth * layers,
++		.kind = kind,
++	};
++	upload.row_pitch = (VkDeviceSize)(((row_length ? row_length : extent.width) + 3) / 4) * block;
++	upload.slice_pitch = (VkDeviceSize)(((image_height ? image_height : extent.height) + 3) / 4) * upload.row_pitch;
++	GArray *list = g_hash_table_lookup(pending, command_buffer);
++	if (!list) {
++		list = g_array_new(FALSE, FALSE, sizeof(struct upload));
++		g_hash_table_insert(pending, command_buffer, list);
++	}
++	g_array_append_val(list, upload);
++	g_mutex_unlock(&lock);
++}
++
++static void VKAPI_CALL copy_buffer_to_image(VkCommandBuffer command_buffer, VkBuffer buffer, VkImage image, VkImageLayout layout, uint32_t count, const VkBufferImageCopy *regions)
++{
++	if (has_emulated_devices()) {
++		for (uint32_t i = 0; i < count; i++)
++			add_upload(command_buffer, buffer, image, regions[i].bufferOffset, regions[i].bufferRowLength, regions[i].bufferImageHeight,
++			           regions[i].imageExtent, regions[i].imageSubresource.layerCount);
++	}
++	real_copy_buffer_to_image(command_buffer, buffer, image, layout, count, regions);
++}
++
++static void VKAPI_CALL copy_buffer_to_image2(VkCommandBuffer command_buffer, const VkCopyBufferToImageInfo2 *info)
++{
++	if (has_emulated_devices()) {
++		for (uint32_t i = 0; i < info->regionCount; i++) {
++			const VkBufferImageCopy2 *region = &info->pRegions[i];
++			add_upload(command_buffer, info->srcBuffer, info->dstImage, region->bufferOffset, region->bufferRowLength, region->bufferImageHeight,
++			           region->imageExtent, region->imageSubresource.layerCount);
++		}
++	}
++	real_copy_buffer_to_image2(command_buffer, info);
++}
++
++static VkResult VKAPI_CALL allocate_command_buffers(VkDevice device, const VkCommandBufferAllocateInfo *info, VkCommandBuffer *command_buffers)
++{
++	VkResult result = real_allocate_command_buffers(device, info, command_buffers);
++	if (result == VK_SUCCESS && has_emulated_devices()) {
++		g_mutex_lock(&lock);
++		if (lookup_emulated_device(device)) {
++			for (uint32_t i = 0; i < info->commandBufferCount; i++) {
++				g_hash_table_remove(pending, command_buffers[i]);
++				struct cmd_info *entry = g_new(struct cmd_info, 1);
++				*entry = (struct cmd_info){device, info->commandPool};
++				g_hash_table_insert(cmd_buffers, command_buffers[i], entry);
++			}
++		}
++		g_mutex_unlock(&lock);
++	}
++	return result;
++}
++
++static VkResult VKAPI_CALL begin_command_buffer(VkCommandBuffer command_buffer, const VkCommandBufferBeginInfo *info)
++{
++	if (has_emulated_devices()) {
++		g_mutex_lock(&lock);
++		g_hash_table_remove(pending, command_buffer);
++		g_mutex_unlock(&lock);
++	}
++	return real_begin_command_buffer(command_buffer, info);
++}
++
++static VkResult VKAPI_CALL reset_command_buffer(VkCommandBuffer command_buffer, VkCommandBufferResetFlags flags)
++{
++	if (has_emulated_devices()) {
++		g_mutex_lock(&lock);
++		g_hash_table_remove(pending, command_buffer);
++		g_mutex_unlock(&lock);
++	}
++	return real_reset_command_buffer(command_buffer, flags);
++}
++
++static void VKAPI_CALL free_command_buffers(VkDevice device, VkCommandPool pool, uint32_t count, const VkCommandBuffer *command_buffers)
++{
++	if (has_emulated_devices()) {
++		g_mutex_lock(&lock);
++		for (uint32_t i = 0; i < count; i++) {
++			g_hash_table_remove(pending, command_buffers[i]);
++			g_hash_table_remove(cmd_buffers, command_buffers[i]);
++		}
++		g_mutex_unlock(&lock);
++	}
++	real_free_command_buffers(device, pool, count, command_buffers);
++}
++
++static VkResult VKAPI_CALL reset_command_pool(VkDevice device, VkCommandPool pool, VkCommandPoolResetFlags flags)
++{
++	if (pool && has_emulated_devices()) {
++		g_mutex_lock(&lock);
++		GHashTableIter iter;
++		gpointer key, val;
++		g_hash_table_iter_init(&iter, cmd_buffers);
++		while (g_hash_table_iter_next(&iter, &key, &val)) {
++			struct cmd_info *ci = val;
++			if (ci->device == device && ci->pool == pool)
++				g_hash_table_remove(pending, key);
++		}
++		g_mutex_unlock(&lock);
++	}
++	return real_reset_command_pool(device, pool, flags);
++}
++
++static void VKAPI_CALL destroy_command_pool(VkDevice device, VkCommandPool pool, const VkAllocationCallbacks *allocator)
++{
++	if (pool && has_emulated_devices()) {
++		g_mutex_lock(&lock);
++		GHashTableIter iter;
++		gpointer key, val;
++		g_hash_table_iter_init(&iter, cmd_buffers);
++		while (g_hash_table_iter_next(&iter, &key, &val)) {
++			struct cmd_info *ci = val;
++			if (ci->device == device && ci->pool == pool) {
++				g_hash_table_remove(pending, key);
++				g_hash_table_iter_remove(&iter);
++			}
++		}
++		g_mutex_unlock(&lock);
++	}
++	real_destroy_command_pool(device, pool, allocator);
++}
++
++static void VKAPI_CALL execute_commands(VkCommandBuffer primary, uint32_t count, const VkCommandBuffer *secondaries)
++{
++	if (has_emulated_devices()) {
++		g_mutex_lock(&lock);
++		for (uint32_t i = 0; i < count; i++) {
++			GArray *list = g_hash_table_lookup(pending, secondaries[i]);
++			if (!list || !list->len)
++				continue;
++			GArray *target = g_hash_table_lookup(pending, primary);
++			if (!target) {
++				target = g_array_new(FALSE, FALSE, sizeof(struct upload));
++				g_hash_table_insert(pending, primary, target);
++			}
++			g_array_append_vals(target, list->data, list->len);
++			g_hash_table_remove(pending, secondaries[i]);
++		}
++		g_mutex_unlock(&lock);
++	}
++	real_execute_commands(primary, count, secondaries);
++}
++
++/* transcoding at submit */
++
++struct row {
++	uint8_t *data;
++	uint32_t blocks;
++	enum etc2_kind kind;
++};
++
++struct job {
++	struct row *rows;
++	size_t count;
++	atomic_size_t next;
++	int workers_left;
++	GMutex mutex;
++	GCond done;
++};
++
++/* staging memory is usually write-combined, which plain loads read slowly; streaming loads don't */
++#if defined(__x86_64__)
++__attribute__((target("sse4.1"))) static void copy_streaming(uint8_t *dst, const uint8_t *src, size_t size)
++{
++	size_t head = (16 - ((uintptr_t)src & 15)) & 15;
++	if (head > size)
++		head = size;
++	memcpy(dst, src, head);
++	size_t i = head;
++	for (; i + 16 <= size; i += 16)
++		_mm_storeu_si128((__m128i *)(dst + i), _mm_stream_load_si128((__m128i *)(src + i)));
++	memcpy(dst + i, src + i, size - i);
++}
++#endif
++
++static void copy_from_mapped(uint8_t *dst, const uint8_t *src, size_t size)
++{
++#if defined(__x86_64__)
++	static int sse41 = -1;
++	if (sse41 == -1)
++		sse41 = __builtin_cpu_supports("sse4.1");
++	if (sse41) {
++		copy_streaming(dst, src, size);
++		return;
++	}
++#endif
++	memcpy(dst, src, size);
++}
++
++static void run_rows(struct job *job)
++{
++	uint8_t stack_buf[4096];
++	uint8_t *heap_buf = NULL;
++	size_t heap_size = 0;
++	size_t chunk = job->count >= 32 ? 4 : 1;
++	size_t start;
++	while ((start = atomic_fetch_add_explicit(&job->next, chunk, memory_order_relaxed)) < job->count) {
++		size_t end = start + chunk;
++		if (end > job->count)
++			end = job->count;
++		for (size_t i = start; i < end; i++) {
++			struct row *row = &job->rows[i];
++			size_t size = (size_t)row->blocks * etc2_block_bytes(row->kind);
++			uint8_t *scratch = stack_buf;
++			if (size > sizeof(stack_buf)) {
++				if (size > heap_size) {
++					heap_size = size;
++					heap_buf = g_realloc(heap_buf, size);
++				}
++				scratch = heap_buf;
++			}
++			copy_from_mapped(scratch, row->data, size);
++			etc2_transcode_blocks(row->kind, scratch, row->blocks);
++			memcpy(row->data, scratch, size);
++		}
++	}
++	g_free(heap_buf);
++}
++
++static void worker(gpointer data, gpointer user_data)
++{
++	static __thread bool niced;
++	if (!niced) {
++		/* Keep helper threads below normal desktop priority even when GameMode boosts the app. */
++		setpriority(PRIO_PROCESS, 0, 3);
++		niced = true;
++	}
++	struct job *job = data;
++	run_rows(job);
++	g_mutex_lock(&job->mutex);
++	if (--job->workers_left == 0)
++		g_cond_signal(&job->done);
++	g_mutex_unlock(&job->mutex);
++}
++
++static void run_job(struct row *rows, size_t count, size_t blocks)
++{
++	static GThreadPool *pool;
++	static int threads;
++	struct job job = {.rows = rows, .count = count};
++	atomic_init(&job.next, 0);
++	if (!count)
++		return;
++	if (g_once_init_enter(&pool)) {
++		long cpus = sysconf(_SC_NPROCESSORS_ONLN);
++		threads = cpus > 2 ? (int)MIN(cpus - 2, 8) : 1;
++		g_once_init_leave(&pool, g_thread_pool_new(worker, NULL, threads, FALSE, NULL));
++	}
++	int helpers = (pool && count >= 4 && blocks >= 1024) ? MIN((int)(blocks / 1024), threads) : 0;
++	if (helpers == 0) {
++		run_rows(&job);
++		return;
++	}
++	g_mutex_init(&job.mutex);
++	g_cond_init(&job.done);
++	job.workers_left = helpers;
++	int pushed = 0;
++	for (int i = 0; i < helpers; i++) {
++		if (g_thread_pool_push(pool, &job, NULL))
++			pushed++;
++	}
++	if (pushed < helpers) {
++		g_mutex_lock(&job.mutex);
++		job.workers_left -= (helpers - pushed);
++		g_mutex_unlock(&job.mutex);
++	}
++	run_rows(&job);
++	g_mutex_lock(&job.mutex);
++	while (job.workers_left > 0)
++		g_cond_wait(&job.done, &job.mutex);
++	g_mutex_unlock(&job.mutex);
++	g_mutex_clear(&job.mutex);
++	g_cond_clear(&job.done);
++}
++
++struct seen_key {
++	VkDeviceMemory memory;
++	VkDeviceSize start;
++	VkDeviceSize end;
++	enum etc2_kind kind;
++};
++
++static guint seen_key_hash(gconstpointer ptr)
++{
++	const struct seen_key *k = ptr;
++	uint64_t h = (uintptr_t)k->memory * 0x9E3779B97F4A7C15ull;
++	h ^= k->start * 0xBF58476D1CE4E5B9ull;
++	h ^= k->end * 0x94D049BB133111EBull;
++	h ^= (uint64_t)k->kind;
++	return (guint)(h ^ (h >> 32));
++}
++
++static gboolean seen_key_equal(gconstpointer a, gconstpointer b)
++{
++	const struct seen_key *ka = a;
++	const struct seen_key *kb = b;
++	return ka->memory == kb->memory && ka->start == kb->start && ka->end == kb->end && ka->kind == kb->kind;
++}
++
++struct mapping {
++	VkDeviceMemory memory;
++	VkDevice device;
++	bool ours, coherent, wrote;
++	VkDeviceSize start, end; /* what was rewritten */
++	VkDeviceSize map_offset, map_end, mem_size;
++	VkDeviceSize atom_size;
++	PFN_vkUnmapMemory unmap_fn;
++	PFN_vkFlushMappedMemoryRanges flush_fn;
++};
++
++static void log_stats(size_t blocks, gint64 start)
++{
++	static int enabled = -1;
++	static gint64 window_start, busiest;
++	static size_t window_blocks;
++	static GMutex stats_lock;
++	if (enabled == -1)
++		enabled = getenv("ATL_FPS_LOG") != NULL;
++	if (!enabled)
++		return;
++	g_autoptr(GMutexLocker) locker = g_mutex_locker_new(&stats_lock);
++	gint64 now = g_get_monotonic_time();
++	window_blocks += blocks;
++	busiest = MAX(busiest, now - start);
++	if (now - window_start < G_USEC_PER_SEC)
++		return;
++	if (window_start && window_blocks)
++		fprintf(stderr, "ATL-ETC2: %zu blocks transcoded, longest submit %.1f ms\n", window_blocks, busiest / 1000.0);
++	window_start = now;
++	window_blocks = 0;
++	busiest = 0;
++}
++
++static void transcode_command_buffers(uint32_t count, const VkCommandBuffer *command_buffers)
++{
++	GArray *uploads = NULL;
++	g_rw_lock_reader_lock(&mapping_lock);
++	g_mutex_lock(&lock);
++	if (!pending) {
++		g_mutex_unlock(&lock);
++		g_rw_lock_reader_unlock(&mapping_lock);
++		return;
++	}
++	for (uint32_t i = 0; i < count; i++) {
++		GArray *list;
++		if (!g_hash_table_steal_extended(pending, command_buffers[i], NULL, (gpointer *)&list))
++			continue;
++		if (!uploads)
++			uploads = list;
++		else {
++			g_array_append_vals(uploads, list->data, list->len);
++			g_array_unref(list);
++		}
++	}
++	if (!uploads) {
++		g_mutex_unlock(&lock);
++		g_rw_lock_reader_unlock(&mapping_lock);
++		return;
++	}
++	gint64 start_time = g_get_monotonic_time();
++	GArray *rows = g_array_new(FALSE, FALSE, sizeof(struct row));
++	GArray *mappings = g_array_new(FALSE, FALSE, sizeof(struct mapping));
++	GHashTable *seen = uploads->len > 1 ? g_hash_table_new(seen_key_hash, seen_key_equal) : NULL;
++	struct seen_key *seen_keys = seen ? g_new(struct seen_key, uploads->len) : NULL;
++	guint seen_count = 0;
++	size_t blocks = 0;
++	for (guint i = 0; i < uploads->len; i++) {
++		struct upload *upload = &g_array_index(uploads, struct upload, i);
++		if (!upload->slices || !upload->rows || !upload->blocks_per_row)
++			continue;
++		struct buffer_binding *binding = g_hash_table_lookup(buffers, upload->buffer);
++		struct memory_info *memory = binding ? g_hash_table_lookup(memories, binding->memory) : NULL;
++		if (!memory) {
++			static bool warned;
++			if (!warned)
++				fprintf(stderr, "ATL: an ETC2 upload comes from memory the CPU can't reach, left as it is\n");
++			warned = true;
++			continue;
++		}
++		struct device_info *dev = lookup_emulated_device(memory->device);
++		if (!dev)
++			continue;
++		size_t block = etc2_block_bytes(upload->kind);
++		VkDeviceSize start = binding->offset + upload->offset;
++		VkDeviceSize end = start + (VkDeviceSize)(upload->slices - 1) * upload->slice_pitch + (VkDeviceSize)(upload->rows - 1) * upload->row_pitch + (VkDeviceSize)upload->blocks_per_row * block;
++		/* the same staging blocks copied to two images are rewritten once */
++		if (seen) {
++			struct seen_key key = {binding->memory, start, end, upload->kind};
++			if (g_hash_table_contains(seen, &key))
++				continue;
++			seen_keys[seen_count] = key;
++			g_hash_table_add(seen, &seen_keys[seen_count]);
++			seen_count++;
++		}
++
++		bool ours = !memory->app_mapped;
++		if (ours) {
++			if (memory->temp_maps == 0) {
++				void *data = NULL;
++				if (dev->map_memory(memory->device, binding->memory, 0, VK_WHOLE_SIZE, 0, &data) != VK_SUCCESS)
++					continue;
++				memory->mapped = data;
++				memory->map_offset = 0;
++				memory->map_size = memory->size;
++			}
++			memory->temp_maps++;
++		}
++		bool wrote = false;
++		if (!memory->mapped || start < memory->map_offset || end > memory->map_offset + memory->map_size || end < start) {
++			static bool warned;
++			if (!warned)
++				fprintf(stderr, "ATL: an ETC2 upload lies outside the app's mapping of its memory, left as it is\n");
++			warned = true;
++		} else {
++			uint8_t *data = (uint8_t *)memory->mapped + (start - memory->map_offset);
++			for (uint32_t slice = 0; slice < upload->slices; slice++) {
++				for (uint32_t y = 0; y < upload->rows; y++) {
++					struct row row = {data + slice * upload->slice_pitch + y * upload->row_pitch, upload->blocks_per_row, upload->kind};
++					g_array_append_val(rows, row);
++					blocks += upload->blocks_per_row;
++				}
++			}
++			wrote = true;
++		}
++		if (ours || (!memory->coherent && wrote)) {
++			struct mapping mapping = {
++				.memory = binding->memory,
++				.device = memory->device,
++				.ours = ours,
++				.coherent = memory->coherent,
++				.wrote = wrote,
++				.start = start,
++				.end = end,
++				.map_offset = memory->map_offset,
++				.map_end = memory->map_offset + memory->map_size,
++				.mem_size = memory->size,
++				.atom_size = dev->atom_size,
++				.unmap_fn = dev->unmap_memory,
++				.flush_fn = dev->flush_mapped_memory_ranges,
++			};
++			g_array_append_val(mappings, mapping);
++		}
++	}
++	g_mutex_unlock(&lock);
++	run_job((struct row *)rows->data, rows->len, blocks);
++	g_mutex_lock(&lock);
++	/* Pass 1: flush all non-coherent ranges in batches while every temporary mapping is still alive. */
++	VkMappedMemoryRange flush_batch[32];
++	uint32_t flush_count = 0;
++	VkDevice flush_device = VK_NULL_HANDLE;
++	PFN_vkFlushMappedMemoryRanges flush_fn = NULL;
++	for (guint i = 0; i < mappings->len; i++) {
++		struct mapping *mapping = &g_array_index(mappings, struct mapping, i);
++		if (!mapping->coherent && mapping->wrote) {
++			VkDeviceSize atom = mapping->atom_size;
++			VkDeviceSize from = (mapping->start / atom) * atom;
++			if (from < mapping->map_offset)
++				from = mapping->map_offset;
++			VkDeviceSize to = ((mapping->end + atom - 1) / atom) * atom;
++			if (to < mapping->end || to > mapping->map_end)
++				to = mapping->map_end;
++			if (to > from) {
++				if (flush_count > 0 && (flush_count == G_N_ELEMENTS(flush_batch) || mapping->device != flush_device || mapping->flush_fn != flush_fn)) {
++					flush_fn(flush_device, flush_count, flush_batch);
++					flush_count = 0;
++				}
++				flush_device = mapping->device;
++				flush_fn = mapping->flush_fn;
++				VkDeviceSize flush_size = (to == mapping->mem_size) ? VK_WHOLE_SIZE : (to - from);
++				flush_batch[flush_count++] = (VkMappedMemoryRange){VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE, NULL, mapping->memory, from, flush_size};
++			}
++		}
++	}
++	if (flush_count > 0)
++		flush_fn(flush_device, flush_count, flush_batch);
++	/* Pass 2: release temporary mappings only after the last concurrent submit finishes. */
++	for (guint i = 0; i < mappings->len; i++) {
++		struct mapping *mapping = &g_array_index(mappings, struct mapping, i);
++		if (mapping->ours) {
++			struct memory_info *memory = g_hash_table_lookup(memories, mapping->memory);
++			if (memory && memory->temp_maps > 0) {
++				memory->temp_maps--;
++				if (memory->temp_maps == 0 && !memory->app_mapped) {
++					mapping->unmap_fn(mapping->device, mapping->memory);
++					memory->mapped = NULL;
++					memory->map_offset = 0;
++					memory->map_size = 0;
++				}
++			}
++		}
++	}
++	g_mutex_unlock(&lock);
++	g_rw_lock_reader_unlock(&mapping_lock);
++	log_stats(blocks, start_time);
++	if (seen)
++		g_hash_table_destroy(seen);
++	g_free(seen_keys);
++	g_array_unref(mappings);
++	g_array_unref(rows);
++	g_array_unref(uploads);
++}
++
++static VkResult VKAPI_CALL queue_submit(VkQueue queue, uint32_t count, const VkSubmitInfo *submits, VkFence fence)
++{
++	if (has_emulated_devices()) {
++		for (uint32_t i = 0; i < count; i++)
++			transcode_command_buffers(submits[i].commandBufferCount, submits[i].pCommandBuffers);
++	}
++	return real_queue_submit(queue, count, submits, fence);
++}
++
++static VkResult VKAPI_CALL queue_submit2(VkQueue queue, uint32_t count, const VkSubmitInfo2 *submits, VkFence fence)
++{
++	if (has_emulated_devices()) {
++		for (uint32_t i = 0; i < count; i++) {
++			uint32_t n = submits[i].commandBufferInfoCount;
++			if (!n)
++				continue;
++			VkCommandBuffer stack_cmds[32];
++			VkCommandBuffer *cmds = n <= G_N_ELEMENTS(stack_cmds) ? stack_cmds : g_new(VkCommandBuffer, n);
++			for (uint32_t j = 0; j < n; j++)
++				cmds[j] = submits[i].pCommandBufferInfos[j].commandBuffer;
++			transcode_command_buffers(n, cmds);
++			if (cmds != stack_cmds)
++				g_free(cmds);
++		}
++	}
++	return real_queue_submit2(queue, count, submits, fence);
++}
++
++PFN_vkVoidFunction atl_vk_etc2_wrap(const char *name, PFN_vkVoidFunction function)
++{
++	if (!function)
++		return function;
++#define WRAP(vk_name, real, wrapper)        \
++	if (!strcmp(name, vk_name)) {           \
++		real = (void *)function;            \
++		return (PFN_vkVoidFunction)wrapper; \
++	}
++	WRAP("vkGetPhysicalDeviceFeatures", real_features, get_features)
++	WRAP("vkGetPhysicalDeviceFeatures2", real_features2, get_features2)
++	WRAP("vkGetPhysicalDeviceFeatures2KHR", real_features2, get_features2)
++	WRAP("vkGetPhysicalDeviceFormatProperties", real_format_properties, get_format_properties)
++	WRAP("vkGetPhysicalDeviceFormatProperties2", real_format_properties2, get_format_properties2)
++	WRAP("vkGetPhysicalDeviceFormatProperties2KHR", real_format_properties2, get_format_properties2)
++	WRAP("vkGetPhysicalDeviceImageFormatProperties", real_image_format_properties, get_image_format_properties)
++	WRAP("vkGetPhysicalDeviceImageFormatProperties2", real_image_format_properties2, get_image_format_properties2)
++	WRAP("vkGetPhysicalDeviceImageFormatProperties2KHR", real_image_format_properties2, get_image_format_properties2)
++	WRAP("vkDestroyDevice", real_destroy_device, destroy_device)
++	WRAP("vkCreateImage", real_create_image, create_image)
++	WRAP("vkDestroyImage", real_destroy_image, destroy_image)
++	WRAP("vkCreateImageView", real_create_image_view, create_image_view)
++	WRAP("vkAllocateMemory", real_allocate_memory, allocate_memory)
++	WRAP("vkFreeMemory", real_free_memory, free_memory)
++	WRAP("vkMapMemory", real_map_memory, map_memory)
++	WRAP("vkUnmapMemory", real_unmap_memory, unmap_memory)
++	WRAP("vkBindBufferMemory", real_bind_buffer_memory, bind_buffer_memory)
++	WRAP("vkBindBufferMemory2", real_bind_buffer_memory2, bind_buffer_memory2)
++	WRAP("vkBindBufferMemory2KHR", real_bind_buffer_memory2, bind_buffer_memory2)
++	WRAP("vkDestroyBuffer", real_destroy_buffer, destroy_buffer)
++	WRAP("vkCmdCopyBufferToImage", real_copy_buffer_to_image, copy_buffer_to_image)
++	WRAP("vkCmdCopyBufferToImage2", real_copy_buffer_to_image2, copy_buffer_to_image2)
++	WRAP("vkCmdCopyBufferToImage2KHR", real_copy_buffer_to_image2, copy_buffer_to_image2)
++	WRAP("vkAllocateCommandBuffers", real_allocate_command_buffers, allocate_command_buffers)
++	WRAP("vkBeginCommandBuffer", real_begin_command_buffer, begin_command_buffer)
++	WRAP("vkResetCommandBuffer", real_reset_command_buffer, reset_command_buffer)
++	WRAP("vkFreeCommandBuffers", real_free_command_buffers, free_command_buffers)
++	WRAP("vkResetCommandPool", real_reset_command_pool, reset_command_pool)
++	WRAP("vkDestroyCommandPool", real_destroy_command_pool, destroy_command_pool)
++	WRAP("vkCmdExecuteCommands", real_execute_commands, execute_commands)
++	WRAP("vkQueueSubmit", real_queue_submit, queue_submit)
++	WRAP("vkQueueSubmit2", real_queue_submit2, queue_submit2)
++	WRAP("vkQueueSubmit2KHR", real_queue_submit2, queue_submit2)
++#undef WRAP
++	return function;
++}
+diff --git a/src/libandroid/vulkan_etc2.h b/src/libandroid/vulkan_etc2.h
+new file mode 100644
+index 00000000..bd96ddb0
+--- /dev/null
++++ b/src/libandroid/vulkan_etc2.h
+@@ -0,0 +1,22 @@
++#ifndef VULKAN_ETC2_H
++#define VULKAN_ETC2_H
++
++#include <vulkan/vulkan.h>
++
++struct atl_vk_etc2_device_features_state {
++	VkPhysicalDeviceFeatures features_copy;
++	VkPhysicalDeviceFeatures2 features2_copy;
++	VkPhysicalDeviceFeatures2 *patched_features2;
++};
++
++/* Wraps the Vulkan functions ETC2 emulation needs; returns function unchanged otherwise. */
++PFN_vkVoidFunction atl_vk_etc2_wrap(const char *name, PFN_vkVoidFunction function);
++
++/* Device creation/destruction: an app that saw emulated ETC2 support may enable the feature,
++ * which the driver lacks. Clears it for the call (restore puts any in-chain node back). */
++void atl_vk_etc2_device_features(VkPhysicalDevice physical_device, VkDeviceCreateInfo *info, struct atl_vk_etc2_device_features_state *state);
++void atl_vk_etc2_device_features_restore(struct atl_vk_etc2_device_features_state *state);
++void atl_vk_etc2_device_created(VkPhysicalDevice physical_device, VkDevice device);
++void atl_vk_etc2_device_destroyed(VkDevice device);
++
++#endif

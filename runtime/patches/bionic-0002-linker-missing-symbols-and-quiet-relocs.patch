@@ -1,0 +1,24 @@
+diff --git a/linker/linker.c b/linker/linker.c
+index 7824cc1..46552a5 100644
+--- a/linker/linker.c
++++ b/linker/linker.c
+@@ -1874,6 +1874,7 @@ static int apkenv_reloc_library(soinfo *si, REL_TYPE *rel, size_t count)
+ 				if (ELF_ST_BIND(s->st_info) != STB_WEAK) {
+ 					DL_ERR("cannot locate symbol \"%s\" referenced by \"%s\"...", sym_name, si->name);
+ 					if(getenv("LINKER_PRINT_MISSING_SYMBOLS_AND_DIE")) {
++						fprintf(stderr, "missing symbol: \"%s\" referenced by \"%s\"\n", sym_name, si->name);
+ 						die_because_of_missing_symbols = true;
+ 						return 0;
+ 					}
+@@ -2269,9 +2270,9 @@ static inline bool apkenv_apply_packed_relocs(soinfo *si, const uint8_t* packed_
+ 			// FIXME: clean up apkenv_reloc_library so we don't need to do this
+ 			// (this function expects an array, and will probably be extra slow like this)
+ #if defined(USE_RELA)
+-			fprintf(stderr, "calling apkenv_reloc_library with packed reloc: {.offset = 0x%lx, .r_info = 0x%lx, .r_addend = 0x%lx}\n", reloc.r_offset, reloc.r_info, reloc.r_addend);
++			LINKER_DEBUG_PRINTF("calling apkenv_reloc_library with packed reloc: {.offset = 0x%lx, .r_info = 0x%lx, .r_addend = 0x%lx}\n", reloc.r_offset, reloc.r_info, reloc.r_addend);
+ #else
+-			fprintf(stderr, "calling apkenv_reloc_library with packed reloc: {.offset = 0x%lx, .r_info = 0x%lx}\n", reloc.r_offset, reloc.r_info);
++			LINKER_DEBUG_PRINTF("calling apkenv_reloc_library with packed reloc: {.offset = 0x%lx, .r_info = 0x%lx}\n", reloc.r_offset, reloc.r_info);
+ #endif
+ 			ret = apkenv_reloc_library(si, &reloc, 1);
+ 			if (unlikely(ret))

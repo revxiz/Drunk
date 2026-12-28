@@ -1,0 +1,357 @@
+diff --git a/src/api-impl-jni/app/android_app_Activity.c b/src/api-impl-jni/app/android_app_Activity.c
+index a48c50a..ec83017 100644
+--- a/src/api-impl-jni/app/android_app_Activity.c
++++ b/src/api-impl-jni/app/android_app_Activity.c
+@@ -9,6 +9,8 @@
+ #include "../generated_headers/android_app_Activity.h"
+ #include "../../main-executable/back_button.h"
+ #include "android_app_Activity.h"
++#include "../views/pointer_capture.h"
++#include "../widgets/WrapperWidget.h"
+ 
+ extern GtkWindow *window;
+ 
+@@ -28,7 +30,7 @@ static void activity_close(JNIEnv *env, jobject activity)
+ 	// in case some exception was left unhandled in native code, print it here so we don't confuse it with an exception thrown by onDestroy
+ 	if ((*env)->ExceptionCheck(env)) {
+ 		fprintf(stderr, "activity.onDestroy: seems there was a pending exception... :");
+-		(*env)->ExceptionDescribe(env);
++		atl_report_exception(env);
+ 	}
+ 
+ 	GtkWidget *decor_view = get_decor_view(env, activity);
+@@ -38,24 +40,26 @@ static void activity_close(JNIEnv *env, jobject activity)
+ 	/* -- run the activity's onDestroy -- */
+ 	(*env)->CallVoidMethod(env, activity, handle_cache.activity.onDestroy);
+ 	if ((*env)->ExceptionCheck(env))
+-		(*env)->ExceptionDescribe(env);
++		atl_report_exception(env);
+ }
+ 
+ static void activity_unfocus(JNIEnv *env, jobject activity)
+ {
++	atl_pointer_capture_release();
++	atl_cursor_reset_window_content();
+ 	if (!_GET_BOOL_FIELD(activity, "paused")) {
+ 		(*env)->CallVoidMethod(env, activity, handle_cache.activity.onPause);
+ 		if ((*env)->ExceptionCheck(env))
+-			(*env)->ExceptionDescribe(env);
++			atl_report_exception(env);
+ 	}
+ 
+ 	(*env)->CallVoidMethod(env, activity, handle_cache.activity.onStop);
+ 	if ((*env)->ExceptionCheck(env))
+-		(*env)->ExceptionDescribe(env);
++		atl_report_exception(env);
+ 
+ 	(*env)->CallVoidMethod(env, activity, handle_cache.activity.onWindowFocusChanged, false);
+ 	if ((*env)->ExceptionCheck(env))
+-		(*env)->ExceptionDescribe(env);
++		atl_report_exception(env);
+ }
+ 
+ static void activity_focus(JNIEnv *env, jobject activity)
+@@ -65,33 +69,151 @@ static void activity_focus(JNIEnv *env, jobject activity)
+ 
+ 	(*env)->CallVoidMethod(env, activity, handle_cache.activity.onStart);
+ 	if ((*env)->ExceptionCheck(env))
+-		(*env)->ExceptionDescribe(env);
++		atl_report_exception(env);
+ 	if (_GET_BOOL_FIELD(activity, "finishing"))
+ 		return;
+ 
+ 	GtkWidget *decor_view = get_decor_view(env, activity);
+ 	GtkStack *stack = GTK_STACK(gtk_window_get_child(window));
++	atl_cursor_reset_window_content();
+ 	gtk_stack_set_visible_child(stack, decor_view);
+ 
+ 	(*env)->CallVoidMethod(env, activity, handle_cache.activity.onResume);
+ 	if ((*env)->ExceptionCheck(env))
+-		(*env)->ExceptionDescribe(env);
++		atl_report_exception(env);
+ 	if (_GET_BOOL_FIELD(activity, "finishing"))
+ 		return;
+ 
+ 	(*env)->CallVoidMethod(env, activity, handle_cache.activity.onPostResume);
+ 	if ((*env)->ExceptionCheck(env))
+-		(*env)->ExceptionDescribe(env);
++		atl_report_exception(env);
+ 	if (_GET_BOOL_FIELD(activity, "finishing"))
+ 		return;
+ 
+ 	(*env)->CallVoidMethod(env, activity, handle_cache.activity.onWindowFocusChanged, true);
+ 	if ((*env)->ExceptionCheck(env))
+-		(*env)->ExceptionDescribe(env);
++		atl_report_exception(env);
++}
++
++/* Widgets that consume typed text themselves get key events before the activity. */
++static bool widget_takes_text_input(GtkWidget *widget)
++{
++	static GType webkit_web_view_type;
++	if (!webkit_web_view_type)
++		webkit_web_view_type = g_type_from_name("WebKitWebView");
++	return GTK_IS_EDITABLE(widget) || GTK_IS_TEXT_VIEW(widget) ||
++	       (webkit_web_view_type && g_type_is_a(G_OBJECT_TYPE(widget), webkit_web_view_type));
++}
++
++/* Keys the activity saw pressed. When the window loses focus their releases go to another window,
++ * so Android ends them with ACTION_UP and FLAG_CANCELED; without that a key held while switching
++ * away (the Alt of Alt+Tab, a movement key) stays down for the app. */
++struct held_key {
++	guint keycode;
++	int android_keycode;
++	int scan_code;
++};
++static GArray *held_keys;
++
++static void track_held_key(guint keycode, int action, JNIEnv *env, jobject key_event)
++{
++	if (!held_keys)
++		held_keys = g_array_new(FALSE, FALSE, sizeof(struct held_key));
++	for (guint i = 0; i < held_keys->len; i++) {
++		if (g_array_index(held_keys, struct held_key, i).keycode == keycode) {
++			if (action == 1 /* ACTION_UP */)
++				g_array_remove_index_fast(held_keys, i);
++			return;
++		}
++	}
++	if (action == 0 /* ACTION_DOWN */) {
++		struct held_key key = {keycode, _GET_INT_FIELD(key_event, "mKeyCode"), _GET_INT_FIELD(key_event, "mScanCode")};
++		g_array_append_val(held_keys, key);
++	}
++}
++
++static void cancel_held_keys(GObject *object, GParamSpec *pspec, gpointer user_data)
++{
++	if (gtk_window_is_active(window))
++		return;
++	atl_mouse_release_held_buttons();
++	if (!held_keys || !held_keys->len)
++		return;
++	JNIEnv *env = atl_push_local_frame();
++	for (guint i = 0; activity_current && i < held_keys->len; i++) {
++		struct held_key *key = &g_array_index(held_keys, struct held_key, i);
++		jobject key_event = (*env)->NewObject(env, handle_cache.key_event.class, handle_cache.key_event.constructor, (jlong)0, (jlong)0,
++		                                      1 /* ACTION_UP */, key->android_keycode, 0, 0, 0, key->scan_code, 0x20 /* FLAG_CANCELED */, 0x101 /* SOURCE_KEYBOARD */);
++		(*env)->CallBooleanMethod(env, activity_current, handle_cache.activity.dispatchKeyEvent, key_event);
++		if ((*env)->ExceptionCheck(env))
++			atl_report_exception(env);
++	}
++	atl_pop_local_frame(env);
++	g_array_set_size(held_keys, 0);
++}
++
++/* Android delivers key events to the window, so Activity.dispatchKeyEvent (and with it
++ * onKeyDown/onKeyUp) sees every key that a focused view doesn't take. This runs in the
++ * capture phase so GtkWindow's own bindings (Tab and arrow focus moves) don't eat keys first. */
++static gboolean activity_key_event(GtkEventControllerKey *controller, int action, guint keyval, guint keycode, GdkModifierType state)
++{
++	if (!activity_current)
++		return FALSE;
++	GtkWidget *focus = gtk_root_get_focus(GTK_ROOT(window));
++	if (focus && widget_takes_text_input(focus))
++		return FALSE;
++
++	JNIEnv *env = atl_push_local_frame();
++	jobject key_event = atl_key_event_new(env, controller, action, keyval, keycode, state);
++	track_held_key(keycode, action, env, key_event);
++	gboolean ret = (*env)->CallBooleanMethod(env, activity_current, handle_cache.activity.dispatchKeyEvent, key_event);
++	if ((*env)->ExceptionCheck(env))
++		atl_report_exception(env);
++	atl_pop_local_frame(env);
++	atl_pointer_capture_schedule_sync();
++	return ret;
++}
++
++static gboolean activity_key_pressed(GtkEventControllerKey *controller, guint keyval, guint keycode, GdkModifierType state, gpointer user_data)
++{
++	/* F11 toggles fullscreen like desktop apps (and desktop Roblox) do */
++	if (keyval == GDK_KEY_F11 && !(state & (GDK_CONTROL_MASK | GDK_ALT_MASK | GDK_SHIFT_MASK | GDK_SUPER_MASK))) {
++		atl_mouse_release_held_buttons();
++		atl_pointer_capture_release();
++		if (gtk_window_is_fullscreen(window))
++			gtk_window_unfullscreen(window);
++		else
++			gtk_window_fullscreen(window);
++		atl_pointer_capture_schedule_sync();
++		return TRUE;
++	}
++	return activity_key_event(controller, 0 /* ACTION_DOWN */, keyval, keycode, state);
++}
++
++static void activity_key_released(GtkEventControllerKey *controller, guint keyval, guint keycode, GdkModifierType state, gpointer user_data)
++{
++	if (keyval == GDK_KEY_F11 && !(state & (GDK_CONTROL_MASK | GDK_ALT_MASK | GDK_SHIFT_MASK | GDK_SUPER_MASK)))
++		return;
++	activity_key_event(controller, 1 /* ACTION_UP */, keyval, keycode, state);
++}
++
++static void install_activity_key_controller(void)
++{
++	static bool installed;
++	if (installed || !window)
++		return;
++	GtkEventController *controller = gtk_event_controller_key_new();
++	gtk_event_controller_set_propagation_phase(controller, GTK_PHASE_CAPTURE);
++	g_signal_connect(controller, "key-pressed", G_CALLBACK(activity_key_pressed), NULL);
++	g_signal_connect(controller, "key-released", G_CALLBACK(activity_key_released), NULL);
++	gtk_widget_add_controller(GTK_WIDGET(window), controller);
++	g_signal_connect(window, "notify::is-active", G_CALLBACK(cancel_held_keys), NULL);
++	installed = true;
+ }
+ 
+ static void activity_update_current(JNIEnv *env)
+ {
++	install_activity_key_controller();
+ 	jobject activity_new = activity_backlog ? g_list_first(activity_backlog)->data : NULL;
+ 
+ 	if (activity_current != activity_new) {
+@@ -111,7 +233,7 @@ static void activity_update_current(JNIEnv *env)
+ 		jclass current_activity_class = (*env)->GetObjectClass(env, activity_current);
+ 		jmethodID current_activity_on_back_pressed_method_id = (*env)->GetMethodID(env, current_activity_class, "onBackPressed", "()V");
+ 		if ((*env)->ExceptionCheck(env))
+-			(*env)->ExceptionDescribe(env);
++			atl_report_exception(env);
+ 
+ 		if (g_list_length(activity_backlog) > 1 || handle_cache.activity.onBackPressed != current_activity_on_back_pressed_method_id) {
+ 			back_button_set_sensitive(true);
+@@ -128,7 +250,7 @@ void activity_window_ready(void)
+ 	for (GList *l = activity_backlog; l != NULL; l = l->next) {
+ 		(*env)->CallVoidMethod(env, l->data, handle_cache.activity.onWindowFocusChanged, true);
+ 		if ((*env)->ExceptionCheck(env))
+-			(*env)->ExceptionDescribe(env);
++			atl_report_exception(env);
+ 	}
+ }
+ 
+@@ -139,13 +261,13 @@ void current_activity_back_pressed(void)
+ 	jclass current_activity_class = (*env)->GetObjectClass(env, activity_current);
+ 	jmethodID current_activity_on_back_pressed_method_id = (*env)->GetMethodID(env, current_activity_class, "onBackPressed", "()V");
+ 	if ((*env)->ExceptionCheck(env))
+-		(*env)->ExceptionDescribe(env);
++		atl_report_exception(env);
+ 
+ 	// Either a new activity was added to the backlog or the current activity's onBackPressed method was changed
+ 	if (g_list_length(activity_backlog) > 1 || handle_cache.activity.onBackPressed != current_activity_on_back_pressed_method_id) {
+ 		(*env)->CallVoidMethod(env, activity_current, handle_cache.activity.onBackPressed);
+ 		if ((*env)->ExceptionCheck(env))
+-			(*env)->ExceptionDescribe(env);
++			atl_report_exception(env);
+ 	} else {
+ 		back_button_set_sensitive(false);
+ 	}
+@@ -175,23 +297,84 @@ static gboolean delayed_close_window(gpointer window)
+ 	return G_SOURCE_REMOVE;
+ }
+ 
++/* window resizes reach the current activity as a configuration change,
++ * debounced so an interactive resize doesn't flood the app */
++static guint resize_timeout;
++static int last_width, last_height;
++
++/* Delivers a pending window size change to the current activity right away.
++ * SurfaceView calls this before surfaceChanged, so apps see the new
++ * configuration before the new surface size, as on Android. */
++void atl_sync_window_size(void)
++{
++	int width = gtk_widget_get_width(GTK_WIDGET(window));
++	int height = gtk_widget_get_height(GTK_WIDGET(window));
++	if (!activity_current || width <= 0 || height <= 0 || (width == last_width && height == last_height))
++		return;
++	last_width = width;
++	last_height = height;
++	JNIEnv *env = get_jni_env();
++	jmethodID resized = _METHOD((*env)->GetObjectClass(env, activity_current), "internalWindowResized", "(II)V");
++	(*env)->CallVoidMethod(env, activity_current, resized, width, height);
++	if ((*env)->ExceptionCheck(env))
++		atl_report_exception(env);
++}
++
++static gboolean deliver_window_resize(gpointer user_data)
++{
++	resize_timeout = 0;
++	atl_sync_window_size();
++	return G_SOURCE_REMOVE;
++}
++
++static void on_surface_layout(GdkSurface *surface, int width, int height, gpointer user_data)
++{
++	if (resize_timeout)
++		g_source_remove(resize_timeout);
++	resize_timeout = g_timeout_add(100, deliver_window_resize, NULL);
++}
++
++static void watch_window_size(void)
++{
++	static gboolean watching, waiting_for_realize;
++	GdkSurface *surface = gtk_native_get_surface(GTK_NATIVE(window));
++	if (watching)
++		return;
++	if (!surface) {
++		if (!waiting_for_realize)
++			g_signal_connect(window, "realize", G_CALLBACK(watch_window_size), NULL);
++		waiting_for_realize = TRUE;
++		return;
++	}
++	last_width = gtk_widget_get_width(GTK_WIDGET(window));
++	last_height = gtk_widget_get_height(GTK_WIDGET(window));
++	g_signal_connect(surface, "layout", G_CALLBACK(on_surface_layout), NULL);
++	watching = TRUE;
++}
++
+ void activity_start(JNIEnv *env, jobject activity_object)
+ {
++	watch_window_size();
+ 	if (activity_current)
+ 		activity_unfocus(env, activity_current);
+ 	activity_current = NULL;
+ 	/* -- run the activity's onCreate -- */
+ 	(*env)->CallVoidMethod(env, activity_object, handle_cache.activity.onCreate, NULL);
+ 	if ((*env)->ExceptionCheck(env))
+-		(*env)->ExceptionDescribe(env);
++		atl_report_exception(env);
+ 
+ 	if (_GET_BOOL_FIELD(activity_object, "finishing")) { // finish() was called before the activity was created
+ 		return;
+ 	}
+ 
++	/* like AOSP's performCreate: fragments added during onCreate get onActivityCreated right after it */
++	(*env)->CallVoidMethod(env, activity_object, handle_cache.activity.dispatchActivityCreated, NULL);
++	if ((*env)->ExceptionCheck(env))
++		atl_report_exception(env);
++
+ 	(*env)->CallVoidMethod(env, activity_object, handle_cache.activity.onPostCreate, NULL);
+ 	if ((*env)->ExceptionCheck(env))
+-		(*env)->ExceptionDescribe(env);
++		atl_report_exception(env);
+ 
+ 	activity_backlog = g_list_prepend(activity_backlog, _REF(activity_object));
+ 
+@@ -244,7 +427,7 @@ JNIEXPORT jboolean JNICALL Java_android_app_Activity_nativeResumeActivity(JNIEnv
+ 			/* -- run the activity's onNewIntent -- */
+ 			(*env)->CallVoidMethod(env, l->data, handle_cache.activity.onNewIntent, intent);
+ 			if ((*env)->ExceptionCheck(env))
+-				(*env)->ExceptionDescribe(env);
++				atl_report_exception(env);
+ 			found = JNI_TRUE;
+ 			break;
+ 		}
+@@ -302,7 +485,7 @@ static void file_dialog_callback(GObject *source_object, GAsyncResult *res, gpoi
+ 
+ 		(*env)->CallVoidMethod(env, d->activity, fileChooserResultCallback, d->request_code, RESULT_OK, d->action, _JSTRING(uri));
+ 		if ((*env)->ExceptionCheck(env))
+-			(*env)->ExceptionDescribe(env);
++			atl_report_exception(env);
+ 
+ 		g_free(uri);
+ 		g_object_unref(file);
+@@ -346,7 +529,7 @@ JNIEXPORT void JNICALL Java_android_app_Activity_nativeFileChooser(JNIEnv *env,
+ 
+ JNIEXPORT jboolean JNICALL Java_android_app_Activity_isInMultiWindowMode(JNIEnv *env, jobject this)
+ {
+-	return !gtk_window_is_maximized(window);
++	return GTK_IS_WINDOW(window) && !gtk_window_is_maximized(window);
+ }
+ 
+ JNIEXPORT jboolean JNICALL Java_android_app_Activity_isTaskRoot(JNIEnv *env, jobject this)

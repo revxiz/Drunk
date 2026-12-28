@@ -1,0 +1,54 @@
+diff --git a/src/api-impl/android/provider/Settings.java b/src/api-impl/android/provider/Settings.java
+index ddee1de4..9ad571ff 100644
+--- a/src/api-impl/android/provider/Settings.java
++++ b/src/api-impl/android/provider/Settings.java
+@@ -20,15 +20,38 @@ public class Settings {
+ 		public static String getString(ContentResolver content_resolver, String key) {
+ 			switch (key) {
+ 				case "android_id":
+-					return "_totally_an_androidID"; // TODO: is this a good ID? :P
++					return androidId();
+ 				case "advertising_id":
+ 					return "";
+ 				default:
+ 					Slog.w(TAG, "!!!! getString: unknown key: >" + key + "<");
+-					return "NOTICEME";
++					return null; // unset keys read as null on Android
+ 			}
+ 		}
+ 
++		private static String android_id;
++
++		/* Like Android 8+: a random 64-bit hex value per app install, kept in the app's data dir.
++		 * A shared constant would make every install look like one device. */
++		private static synchronized String androidId() {
++			if (android_id != null)
++				return android_id;
++			java.io.File file = new java.io.File(android.os.Environment.getExternalStorageDirectory(), ".atl_android_id");
++			try {
++				String stored = new String(java.nio.file.Files.readAllBytes(file.toPath()), java.nio.charset.StandardCharsets.US_ASCII).trim();
++				if (stored.matches("[0-9a-f]{16}"))
++					return android_id = stored;
++			} catch (java.io.IOException e) {
++			}
++			android_id = String.format("%016x", new java.security.SecureRandom().nextLong());
++			try {
++				java.nio.file.Files.write(file.toPath(), android_id.getBytes(java.nio.charset.StandardCharsets.US_ASCII));
++			} catch (java.io.IOException e) {
++				Slog.e(TAG, "could not store the Android ID in " + file + ": " + e);
++			}
++			return android_id;
++		}
++
+ 		protected static Integer getIntOrNull(ContentResolver content_resolver, String key) {
+ 			switch (key) {
+ 				case "limit_ad_tracking":
+@@ -169,7 +192,7 @@ public class Settings {
+ 			switch (key) {
+ 				default:
+ 					Slog.w(TAG, "!!!! getString: unknown key: >" + key + "<");
+-					return "STRING_FROM_SETTINGS_GLOBAL_WITH_KEY_" + key;
++					return null; // unset keys read as null on Android
+ 			}
+ 		}
+ 

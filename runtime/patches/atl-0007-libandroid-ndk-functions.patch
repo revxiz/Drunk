@@ -1,0 +1,112 @@
+diff --git a/src/libandroid/asset_manager.c b/src/libandroid/asset_manager.c
+index 40910e95..f6eb4352 100644
+--- a/src/libandroid/asset_manager.c
++++ b/src/libandroid/asset_manager.c
+@@ -32,7 +32,12 @@ struct Asset *AAssetManager_open(struct AssetManager *asset_manager, const char
+ 	sprintf(path, "%s%s", ASSET_DIR, file_name);
+ 
+ 	android_log_printf(ANDROID_LOG_VERBOSE, "[" __FILE__ "]", "AAssetManager_open called for %s\n", file_name);
++	/* AssetManager2 isn't thread safe. The Java side holds this lock around every call (as AOSP's
++	 * NDK does here); apps open assets from their own threads while the UI thread reconfigures the
++	 * same AssetManager2, and the unlocked reads corrupted it */
++	AssetManager_lock(asset_manager);
+ 	struct Asset *asset = AssetManager_openNonAsset(asset_manager, path, mode);
++	AssetManager_unlock(asset_manager);
+ 
+ 	free(path);
+ 
+@@ -93,7 +98,9 @@ struct AAssetDir *AAssetManager_openDir(struct AssetManager *asset_manager, cons
+ 	char *dirpath = malloc(strlen(ASSET_DIR) + strlen(dirname) + 1);
+ 	sprintf(dirpath, "%s%s", ASSET_DIR, dirname);
+ 
++	AssetManager_lock(asset_manager);
+ 	struct AssetDir *asset_dir = AssetManager_openDir(asset_manager, dirname);
++	AssetManager_unlock(asset_manager);
+ 
+ 	struct AAssetDir *dir = malloc(sizeof(struct AAssetDir));
+ 	dir->asset_dir = asset_dir;
+diff --git a/src/libandroid/configuration.c b/src/libandroid/configuration.c
+index b59de6e1..a057ea66 100644
+--- a/src/libandroid/configuration.c
++++ b/src/libandroid/configuration.c
+@@ -423,3 +423,21 @@ int32_t AConfiguration_match(AConfiguration *base, AConfiguration *requested)
+  */
+ int32_t AConfiguration_isBetterThan(AConfiguration *base, AConfiguration *test,
+                                     AConfiguration *requested);
++
++/**
++ * Return the current screen width in dp units, or
++ * ACONFIGURATION_SCREEN_WIDTH_DP_ANY (0) if not set.
++ */
++int32_t AConfiguration_getScreenWidthDp(AConfiguration *config)
++{
++	return 0; /* ACONFIGURATION_SCREEN_WIDTH_DP_ANY: we don't track a configuration */
++}
++
++/**
++ * Return the current screen height in dp units, or
++ * ACONFIGURATION_SCREEN_HEIGHT_DP_ANY (0) if not set.
++ */
++int32_t AConfiguration_getScreenHeightDp(AConfiguration *config)
++{
++	return 0; /* ACONFIGURATION_SCREEN_HEIGHT_DP_ANY */
++}
+diff --git a/src/libandroid/media.c b/src/libandroid/media.c
+index 477ddc3c..5a1501f9 100644
+--- a/src/libandroid/media.c
++++ b/src/libandroid/media.c
+@@ -581,3 +581,54 @@ void *AMediaExtractor_new(void)
+ {
+ 	return NULL;
+ }
++
++typedef struct AImageReader AImageReader;
++typedef struct AImage AImage;
++struct AHardwareBuffer;
++
++media_status_t AImageReader_new(int32_t width, int32_t height, int32_t format, int32_t maxImages, AImageReader **reader)
++{
++	if (reader)
++		*reader = NULL;
++	return AMEDIA_ERROR_UNSUPPORTED;
++}
++
++media_status_t AImageReader_newWithUsage(int32_t width, int32_t height, int32_t format, uint64_t usage, int32_t maxImages, AImageReader **reader)
++{
++	return AImageReader_new(width, height, format, maxImages, reader);
++}
++
++void AImageReader_delete(AImageReader *reader) {}
++
++media_status_t AImageReader_getWindow(AImageReader *reader, ANativeWindow **window)
++{
++	if (window)
++		*window = NULL;
++	return reader ? AMEDIA_ERROR_UNSUPPORTED : AMEDIA_ERROR_INVALID_PARAMETER;
++}
++
++media_status_t AImageReader_acquireNextImage(AImageReader *reader, AImage **image)
++{
++	if (image)
++		*image = NULL;
++	return reader ? AMEDIA_IMGREADER_NO_BUFFER_AVAILABLE : AMEDIA_ERROR_INVALID_PARAMETER;
++}
++
++media_status_t AImageReader_acquireLatestImage(AImageReader *reader, AImage **image)
++{
++	return AImageReader_acquireNextImage(reader, image);
++}
++
++void AImage_delete(AImage *image) {}
++
++media_status_t AImage_getHardwareBuffer(const AImage *image, struct AHardwareBuffer **buffer)
++{
++	if (buffer)
++		*buffer = NULL;
++	return image ? AMEDIA_ERROR_UNSUPPORTED : AMEDIA_ERROR_INVALID_PARAMETER;
++}
++
++media_status_t AImage_getTimestamp(const AImage *image, int64_t *timestampNs)
++{
++	return image ? AMEDIA_ERROR_UNSUPPORTED : AMEDIA_ERROR_INVALID_PARAMETER;
++}

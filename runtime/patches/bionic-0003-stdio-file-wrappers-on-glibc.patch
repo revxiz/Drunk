@@ -1,0 +1,48 @@
+diff --git a/libc/libc-chk.c b/libc/libc-chk.c
+index bfdc771..dc71b7f 100644
+--- a/libc/libc-chk.c
++++ b/libc/libc-chk.c
+@@ -7,6 +7,7 @@
+ 
+ 
+ #include <sys/select.h>
++#include <sys/socket.h>
+ #include <sys/stat.h>
+ 
+ #include <assert.h>
+@@ -259,3 +260,13 @@ char *bionic___strncpy_chk2(char *__restrict dst, const char *__restrict src,
+ 	}
+ 	return dst;
+ }
++
++ssize_t bionic___sendto_chk(int fd, const void *buf, size_t count, size_t buf_size, int flags,
++                            const struct sockaddr *dest_addr, socklen_t addrlen)
++{
++	if (count > buf_size) {
++		fprintf(stderr, "FORTIFY: sendto: prevented %zu-byte read from %zu-byte buffer\n", count, buf_size);
++		abort();
++	}
++	return sendto(fd, buf, count, flags, dest_addr, addrlen);
++}
+diff --git a/libc/libc-musl.c b/libc/libc-musl.c
+index dea8f14..e17eee5 100644
+--- a/libc/libc-musl.c
++++ b/libc/libc-musl.c
+@@ -317,7 +317,11 @@ int bionic_aio_suspend64(const struct aiocb *const list[], int nent, const struc
+ 	return aio_suspend(list, nent, timeout);
+ }
+ 
+-/* the rest of functions that use FILE (see libc-stdio) */
++#endif /* !__GLIBC__ */
++
++/* the rest of functions that use FILE (see libc-stdio). These are needed with
++ * glibc too: bionic's pre-M __sF streams are not glibc FILEs, so every function
++ * that takes a FILE * has to translate them first. */
+ 
+ ssize_t bionic_getline(char **lineptr, size_t *n, FILE *stream)
+ {
+@@ -699,4 +703,3 @@ int bionic_fwide(FILE *stream, int mode)
+ 	return fwide(bionic_file_to_glibc_file(stream), mode);
+ }
+ 
+-#endif

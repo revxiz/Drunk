@@ -1,0 +1,916 @@
+diff --git a/src/libandroid/native_window.c b/src/libandroid/native_window.c
+index 0d152dc..59cd472 100644
+--- a/src/libandroid/native_window.c
++++ b/src/libandroid/native_window.c
+@@ -16,8 +16,13 @@
+  * limitations under the License.
+  */
+ 
++#include <inttypes.h>
++#include <limits.h>
++#include <math.h>
++#include <stdbool.h>
+ #include <stdint.h>
+ #include <stdlib.h>
++#include <string.h>
+ 
+ #include <EGL/egl.h>
+ 
+@@ -54,6 +59,7 @@
+ #include "../api-impl-jni/defines.h"
+ 
+ #include "native_window.h"
++#include "vulkan_etc2.h"
+ 
+ /**
+  * Transforms that can be applied to buffers as they are displayed to a window.
+@@ -109,33 +115,74 @@ typedef struct ANativeWindow_Buffer {
+  * Acquire a reference on the given {@link ANativeWindow} object. This prevents the object
+  * from being deleted until the reference is removed.
+  */
++extern GThread *main_thread_id;
++
++/* As on Android, a Surface has one ANativeWindow while it is referenced: Roblox asks for it again
++ * on every resize (and never releases those references), and a new window each time meant a new
++ * Wayland child surface each time. References are taken and dropped from any thread: the app's
++ * render thread through EGL or Vulkan surfaces, others through ANativeWindow_fromSurface/_release. */
++static GMutex windows_lock;
++static GHashTable *windows_by_widget; /* SurfaceView widget -> its ANativeWindow */
++
+ void ANativeWindow_acquire(struct ANativeWindow *native_window)
+ {
++	g_mutex_lock(&windows_lock);
+ 	native_window->refcount++;
++	g_mutex_unlock(&windows_lock);
+ }
+ 
+-void ANativeWindow_release(struct ANativeWindow *native_window)
++static gboolean native_window_free(gpointer data)
+ {
+-	native_window->refcount--;
+-	if (native_window->refcount == 0) {
+-		g_clear_signal_handler(&native_window->resize_handler, native_window->surface_view_widget);
+-		if (native_window->wayland_display) {
+-			wl_egl_window_destroy((struct wl_egl_window *)native_window->egl_window);
+-			wl_surface_destroy(native_window->wayland_surface);
+-		} else if (native_window->x11_display) {
+-			XDestroyWindow(native_window->x11_display, native_window->egl_window);
+-		}
+-		free(native_window);
++	struct ANativeWindow *native_window = data;
++	g_clear_signal_handler(&native_window->resize_handler, native_window->surface_view_widget);
++	if (native_window->toplevel_window) {
++		g_clear_signal_handler(&native_window->fullscreen_handler, native_window->toplevel_window);
++		g_clear_signal_handler(&native_window->maximized_handler, native_window->toplevel_window);
++		g_object_remove_weak_pointer(G_OBJECT(native_window->toplevel_window), (gpointer *)&native_window->toplevel_window);
++	}
++	if (native_window->frame_clock) {
++		g_clear_signal_handler(&native_window->layout_handler, native_window->frame_clock);
++		g_object_unref(native_window->frame_clock);
+ 	}
++	if (native_window->wayland_display) {
++		wl_egl_window_destroy((struct wl_egl_window *)native_window->egl_window);
++		wl_subsurface_destroy(native_window->wayland_subsurface);
++		wl_surface_destroy(native_window->wayland_surface);
++	} else if (native_window->x11_display) {
++		XDestroyWindow(native_window->x11_display, native_window->egl_window);
++	}
++	free(native_window);
++	return G_SOURCE_REMOVE;
++}
++
++void ANativeWindow_release(struct ANativeWindow *native_window)
++{
++	g_mutex_lock(&windows_lock);
++	bool last = --native_window->refcount == 0;
++	if (last && windows_by_widget && g_hash_table_lookup(windows_by_widget, native_window->surface_view_widget) == native_window)
++		g_hash_table_remove(windows_by_widget, native_window->surface_view_widget);
++	g_mutex_unlock(&windows_lock);
++	if (!last)
++		return;
++	/* the signal handlers and the child surface belong to GTK's thread */
++	if (g_thread_self() == main_thread_id)
++		native_window_free(native_window);
++	else
++		g_main_context_invoke(NULL, native_window_free, native_window);
+ }
+ 
+ int32_t ANativeWindow_getWidth(struct ANativeWindow *native_window)
+ {
++	/* with a child surface the size is kept up to date on GTK's thread, readable from any */
++	if (native_window->resize_handler)
++		return __atomic_load_n(&native_window->width, __ATOMIC_RELAXED);
+ 	return gtk_widget_get_width(native_window->surface_view_widget);
+ }
+ 
+ int32_t ANativeWindow_getHeight(struct ANativeWindow *native_window)
+ {
++	if (native_window->resize_handler)
++		return __atomic_load_n(&native_window->height, __ATOMIC_RELAXED);
+ 	return gtk_widget_get_height(native_window->surface_view_widget);
+ }
+ 
+@@ -240,16 +287,94 @@ void wl_registry_global_remove_handler(void *data, struct wl_registry *registry,
+ 	printf("removed: %u\n", name);
+ }
+ 
++static void redraw_toplevel(GtkWidget *widget);
++
+ static void on_resize(GtkWidget *self, gint width, gint height, ANativeWindow *native_window)
+ {
++	if (width <= 0 || height <= 0)
++		return;
++	/* read by the Vulkan surface capabilities query on the app's render thread */
++	__atomic_store_n(&native_window->width, width, __ATOMIC_RELEASE);
++	__atomic_store_n(&native_window->height, height, __ATOMIC_RELEASE);
+ 	if (native_window->wayland_display) {
+ 		wl_egl_window_resize((struct wl_egl_window *)native_window->egl_window, width, height, 0, 0);
+ 	} else if (native_window->x11_display) {
+ 		XResizeWindow(native_window->x11_display, (Window)native_window->egl_window, width, height);
+ 	}
++	/* Ensure the toplevel repaints the holepunch and commits after every resize. */
++	redraw_toplevel(self);
++}
++
++/* Subsurface position and stacking only apply when the toplevel surface commits. GTK paints
++ * the SurfaceView through a GtkGraphicsOffload, whose redraws can skip the toplevel, so the
++ * whole window is redrawn. */
++static void redraw_toplevel(GtkWidget *widget)
++{
++	GtkNative *native = gtk_widget_get_native(widget);
++	if (native)
++		gtk_widget_queue_draw(GTK_WIDGET(native));
++}
++
++/* A new subsurface starts above the toplevel at 0,0. Once the app draws into it, it covers the
++ * window, the compositor stops sending the toplevel frame callbacks, and GTK (which paints only
++ * after one) never commits the stacking and position that would uncover it. Commit once. */
++static gboolean commit_toplevel_idle(gpointer widget)
++{
++	GtkNative *native = gtk_widget_get_native(widget);
++	GdkSurface *surface = native ? gtk_native_get_surface(native) : NULL;
++	if (surface && GDK_IS_WAYLAND_SURFACE(surface))
++		wl_surface_commit(gdk_wayland_surface_get_wl_surface(surface));
++	redraw_toplevel(widget);
++	g_object_unref(widget);
++	return G_SOURCE_REMOVE;
++}
++
++/* The direct EGL surface is a separate child surface (or X11 window), so it doesn't move with
++ * the SurfaceView widget by itself. GTK can move the widget without resizing it: GtkStack
++ * slides a new activity in from the right, and maximize or fullscreen drops the shadow
++ * margin. Runs after GTK's layout in every frame; the new position takes effect with the
++ * commit of the frame GTK paints next. */
++static void sync_position(GdkFrameClock *frame_clock, ANativeWindow *native_window)
++{
++	GtkWidget *widget = native_window->surface_view_widget;
++	GtkNative *native = gtk_widget_get_native(widget);
++	graphene_point_t pos;
++	double off_x, off_y;
++
++	if (!native || !gtk_widget_get_mapped(widget) ||
++	    !gtk_widget_compute_point(widget, GTK_WIDGET(native), &GRAPHENE_POINT_INIT(0, 0), &pos))
++		return;
++	gtk_native_get_surface_transform(native, &off_x, &off_y);
++	int x = (int)round(pos.x + off_x);
++	int y = (int)round(pos.y + off_y);
++	if (x == native_window->position_x && y == native_window->position_y)
++		return;
++	native_window->position_x = x;
++	native_window->position_y = y;
++	if (native_window->wayland_subsurface)
++		wl_subsurface_set_position(native_window->wayland_subsurface, x, y);
++	else if (native_window->x11_display)
++		XMoveWindow(native_window->x11_display, (Window)native_window->egl_window, x, y);
++	redraw_toplevel(widget);
++}
++
++/* Re-apply subsurface stacking, position, and holepunch redraw on fullscreen/maximize toggles
++ * so the toplevel never stays stale or opaque over the direct child surface. */
++static void on_window_state_changed(GObject *object, GParamSpec *pspec, ANativeWindow *native_window)
++{
++#if (GTK_MAJOR_VERSION >= 4 && GTK_MINOR_VERSION >= 22)
++	if (native_window->wayland_subsurface && native_window->parent_surface)
++		wl_subsurface_place_below(native_window->wayland_subsurface, native_window->parent_surface);
++#endif
++	native_window->position_x = INT_MIN;
++	native_window->position_y = INT_MIN;
++	if (native_window->surface_view_widget) {
++		gtk_widget_queue_draw(native_window->surface_view_widget);
++		redraw_toplevel(native_window->surface_view_widget);
++		g_idle_add(commit_toplevel_idle, g_object_ref(native_window->surface_view_widget));
++	}
+ }
+ 
+-extern GThread *main_thread_id;
+ ANativeWindow *ANativeWindow_fromSurface(JNIEnv *env, jobject surface)
+ {
+ 	int width;
+@@ -269,10 +394,26 @@ ANativeWindow *ANativeWindow_fromSurface(JNIEnv *env, jobject surface)
+ 
+ 	GtkWidget *surface_view_widget = gtk_widget_get_first_child(_PTR(_GET_LONG_FIELD(surface, "widget")));
+ 	GtkWidget *window = GTK_WIDGET(gtk_widget_get_native(surface_view_widget));
++	if (getenv("ATL_DIRECT_EGL")) {
++		/* the same child surface, unless the window's own surface was replaced underneath it */
++		GdkSurface *toplevel = gtk_native_get_surface(GTK_NATIVE(window));
++		struct wl_surface *parent = toplevel && GDK_IS_WAYLAND_SURFACE(toplevel) ? gdk_wayland_surface_get_wl_surface(toplevel) : NULL;
++		g_mutex_lock(&windows_lock);
++		struct ANativeWindow *existing = windows_by_widget ? g_hash_table_lookup(windows_by_widget, surface_view_widget) : NULL;
++		if (existing && existing->parent_surface == parent)
++			existing->refcount++;
++		else
++			existing = NULL;
++		g_mutex_unlock(&windows_lock);
++		if (existing)
++			return existing;
++	}
+ 	while ((width = gtk_widget_get_width(surface_view_widget)) == 0) {
+ 		// FIXME: UGLY: this loop waits until the SurfaceView widget gets mapped
+ 		if (g_thread_self() == main_thread_id)
+ 			g_main_context_iteration(g_main_context_default(), false);
++		else
++			g_usleep(1000);
+ 	}
+ 	height = gtk_widget_get_height(surface_view_widget);
+ 
+@@ -293,6 +434,8 @@ ANativeWindow *ANativeWindow_fromSurface(JNIEnv *env, jobject surface)
+ 	native_window->surface_view_widget = surface_view_widget;
+ 	native_window->width = width;
+ 	native_window->height = height;
++	native_window->position_x = (int)round(pos.x);
++	native_window->position_y = (int)round(pos.y);
+ 
+ 	GdkDisplay *display = gtk_root_get_display(GTK_ROOT(window));
+ 
+@@ -302,20 +445,32 @@ ANativeWindow *ANativeWindow_fromSurface(JNIEnv *env, jobject surface)
+ 		struct wl_display *wl_display = gdk_wayland_display_get_wl_display(display);
+ 		struct wl_compositor *wl_compositor = gdk_wayland_display_get_wl_compositor(display);
+ 
++		static GMutex registry_lock;
++		g_mutex_lock(&registry_lock);
+ 		if (!wl_subcompositor) { // FIXME this assumes the wl_display doesn't change
+-			struct wl_registry *wl_registry = wl_display_get_registry(wl_display);
++			/* Apps create windows from any thread (Roblox from a Java thread pool). A roundtrip on
++			 * GTK's queue would dispatch GTK's Wayland events on this thread, so the registry gets a
++			 * queue of its own, kept for the subcompositor bound on it. */
++			struct wl_event_queue *queue = wl_display_create_queue(wl_display);
++			struct wl_display *display_wrapper = wl_proxy_create_wrapper(wl_display);
++			wl_proxy_set_queue((struct wl_proxy *)display_wrapper, queue);
++			struct wl_registry *wl_registry = wl_display_get_registry(display_wrapper);
++			wl_proxy_wrapper_destroy(display_wrapper);
+ 			wl_registry_add_listener(wl_registry, &wl_registry_listener, &wl_subcompositor);
+-			wl_display_roundtrip(wl_display);
++			wl_display_roundtrip_queue(wl_display, queue);
+ 			printf("XXX: wl_subcompositor: %p\n", wl_subcompositor);
+ 		}
++		g_mutex_unlock(&registry_lock);
+ 
+ 		struct wl_surface *toplevel_surface = gdk_wayland_surface_get_wl_surface(gtk_native_get_surface(GTK_NATIVE(window)));
+ 
+ 		struct wl_surface *wayland_surface = wl_compositor_create_surface(wl_compositor);
+ 
++		native_window->parent_surface = toplevel_surface;
+ 		struct wl_subsurface *subsurface = wl_subcompositor_get_subsurface(wl_subcompositor, wayland_surface, toplevel_surface);
+ 		wl_subsurface_set_desync(subsurface);
+-		wl_subsurface_set_position(subsurface, pos.x, pos.y);
++		wl_subsurface_set_position(subsurface, native_window->position_x, native_window->position_y);
++		native_window->wayland_subsurface = subsurface;
+ 
+ #if (GTK_MAJOR_VERSION >= 4 && GTK_MINOR_VERSION >= 22)
+ 		/* in Gtk 4.22+ we are able to do hole punching */
+@@ -325,6 +480,7 @@ ANativeWindow *ANativeWindow_fromSurface(JNIEnv *env, jobject surface)
+ 		struct wl_region *empty_region = wl_compositor_create_region(wl_compositor);
+ 		wl_surface_set_input_region(wayland_surface, empty_region);
+ 		wl_region_destroy(empty_region);
++		wl_surface_commit(wayland_surface);
+ 
+ 		struct wl_egl_window *egl_window = wl_egl_window_create(wayland_surface, width, height);
+ 		native_window->egl_window = (EGLNativeWindowType)egl_window;
+@@ -387,6 +543,24 @@ ANativeWindow *ANativeWindow_fromSurface(JNIEnv *env, jobject surface)
+ 
+ 	if (getenv("ATL_DIRECT_EGL") && native_window->resize_handler == 0)
+ 		native_window->resize_handler = g_signal_connect(surface_view_widget, "resize", G_CALLBACK(on_resize), native_window);
++	if (getenv("ATL_DIRECT_EGL") && native_window->egl_window) {
++		native_window->frame_clock = g_object_ref(gdk_surface_get_frame_clock(gtk_native_get_surface(GTK_NATIVE(window))));
++		native_window->layout_handler = g_signal_connect_after(native_window->frame_clock, "layout", G_CALLBACK(sync_position), native_window);
++		if (GTK_IS_WINDOW(window)) {
++			native_window->toplevel_window = window;
++			g_object_add_weak_pointer(G_OBJECT(native_window->toplevel_window), (gpointer *)&native_window->toplevel_window);
++			native_window->fullscreen_handler = g_signal_connect_after(window, "notify::fullscreened", G_CALLBACK(on_window_state_changed), native_window);
++			native_window->maximized_handler = g_signal_connect_after(window, "notify::maximized", G_CALLBACK(on_window_state_changed), native_window);
++		}
++		g_idle_add(commit_toplevel_idle, g_object_ref(surface_view_widget));
++	}
++	if (native_window->parent_surface) {
++		g_mutex_lock(&windows_lock);
++		if (!windows_by_widget)
++			windows_by_widget = g_hash_table_new(NULL, NULL);
++		g_hash_table_insert(windows_by_widget, surface_view_widget, native_window);
++		g_mutex_unlock(&windows_lock);
++	}
+ 
+ 	return native_window;
+ }
+@@ -396,54 +570,562 @@ ANativeWindow *ANativeWindow_fromSurfaceTexture(JNIEnv *env, jobject surfaceText
+ 	return NULL;
+ }
+ 
+-// FIXME 1.5: this most likely belongs elsewhere
++/* Vulkan for apps that render through VK_KHR_android_surface. The host loader has no such
++ * extension, so instance creation swaps it for the window system's surface extension, and an
++ * Android surface becomes a Wayland (or Xlib) surface on the SurfaceView's own child surface,
++ * which only exists with ATL_DIRECT_EGL. Extensions the host lacks are dropped instead of failing
++ * vkCreateInstance/vkCreateDevice, as an Android driver would only offer what it has.
++ * ATL_DISABLE_VULKAN makes instance creation fail, so apps fall back to OpenGL ES. */
++
++static GMutex vk_surface_lock;
++static GMutex vk_device_lock;
++static VkPhysicalDevice vk_physical_device; /* fallback for single-device apps */
++static GHashTable *vk_device_phys;          /* VkDevice -> VkPhysicalDevice */
++static GHashTable *vk_surface_windows; /* VkSurfaceKHR -> struct ANativeWindow* */
++
++struct vk_swapchain_info {
++	VkDevice device;
++	struct ANativeWindow *window;
++	uint32_t width;
++	uint32_t height;
++};
++static GHashTable *vk_swapchains; /* VkSwapchainKHR* -> struct vk_swapchain_info* */
++
++static void vk_swapchain_info_free(gpointer data)
++{
++	struct vk_swapchain_info *info = data;
++	if (info->window)
++		ANativeWindow_release(info->window);
++	g_free(info);
++}
++
++static void vk_swapchains_purge_device(VkDevice device)
++{
++	if (!device)
++		return;
++	g_mutex_lock(&vk_surface_lock);
++	if (vk_swapchains) {
++		GHashTableIter iter;
++		gpointer key, val;
++		g_hash_table_iter_init(&iter, vk_swapchains);
++		while (g_hash_table_iter_next(&iter, &key, &val)) {
++			struct vk_swapchain_info *info = val;
++			if (info->device == device)
++				g_hash_table_iter_remove(&iter);
++		}
++	}
++	g_mutex_unlock(&vk_surface_lock);
++}
++
++static bool vk_swapchain_size_mismatched(VkSwapchainKHR swapchain)
++{
++	bool mismatched = false;
++	g_mutex_lock(&vk_surface_lock);
++	struct vk_swapchain_info *info = vk_swapchains ? g_hash_table_lookup(vk_swapchains, &swapchain) : NULL;
++	if (info && info->window) {
++		int w = __atomic_load_n(&info->window->width, __ATOMIC_ACQUIRE);
++		int h = __atomic_load_n(&info->window->height, __ATOMIC_ACQUIRE);
++		if (w > 0 && h > 0 && ((uint32_t)w != info->width || (uint32_t)h != info->height))
++			mismatched = true;
++	}
++	g_mutex_unlock(&vk_surface_lock);
++	return mismatched;
++}
++
++static VkPhysicalDevice vk_physical_device_for(VkDevice device)
++{
++	g_mutex_lock(&vk_device_lock);
++	VkPhysicalDevice phys = (vk_device_phys && device) ? g_hash_table_lookup(vk_device_phys, device) : NULL;
++	if (!phys)
++		phys = vk_physical_device;
++	g_mutex_unlock(&vk_device_lock);
++	return phys;
++}
++
++static void vk_device_forgotten(VkDevice device)
++{
++	if (!device)
++		return;
++	vk_swapchains_purge_device(device);
++	g_mutex_lock(&vk_device_lock);
++	if (vk_device_phys)
++		g_hash_table_remove(vk_device_phys, device);
++	g_mutex_unlock(&vk_device_lock);
++}
++
++static bool vk_disabled(void)
++{
++	static int disabled = -1;
++	if (disabled == -1)
++		disabled = getenv("ATL_DISABLE_VULKAN") != NULL;
++	return disabled;
++}
++
++static bool vk_has_extension(const VkExtensionProperties *list, uint32_t count, const char *name)
++{
++	for (uint32_t i = 0; i < count; i++) {
++		if (!strcmp(list[i].extensionName, name))
++			return true;
++	}
++	return false;
++}
++
++static VkExtensionProperties *vk_host_instance_extensions(uint32_t *count)
++{
++	*count = 0;
++	if (vkEnumerateInstanceExtensionProperties(NULL, count, NULL) != VK_SUCCESS)
++		return NULL;
++	VkExtensionProperties *list = calloc(*count + 1, sizeof(*list));
++	if (vkEnumerateInstanceExtensionProperties(NULL, count, list) < 0) {
++		free(list);
++		*count = 0;
++		return NULL;
++	}
++	return list;
++}
++
++VkResult bionic_vkEnumerateInstanceExtensionProperties(const char *layer_name, uint32_t *count, VkExtensionProperties *properties)
++{
++	if (layer_name || vk_disabled())
++		return vkEnumerateInstanceExtensionProperties(layer_name, count, properties);
++	uint32_t host_count;
++	VkExtensionProperties *host = vk_host_instance_extensions(&host_count);
++	if (!host)
++		return VK_ERROR_INITIALIZATION_FAILED;
++	if (!vk_has_extension(host, host_count, VK_KHR_ANDROID_SURFACE_EXTENSION_NAME)) {
++		strcpy(host[host_count].extensionName, VK_KHR_ANDROID_SURFACE_EXTENSION_NAME);
++		host[host_count].specVersion = VK_KHR_ANDROID_SURFACE_SPEC_VERSION;
++		host_count++;
++	}
++	VkResult result = VK_SUCCESS;
++	if (!properties) {
++		*count = host_count;
++	} else {
++		if (*count < host_count)
++			result = VK_INCOMPLETE;
++		else
++			*count = host_count;
++		memcpy(properties, host, *count * sizeof(*properties));
++	}
++	free(host);
++	return result;
++}
++
++VkResult bionic_vkCreateInstance(const VkInstanceCreateInfo *create_info, const VkAllocationCallbacks *allocator, VkInstance *instance)
++{
++	if (vk_disabled())
++		return VK_ERROR_INCOMPATIBLE_DRIVER;
++	uint32_t host_count;
++	VkExtensionProperties *host = vk_host_instance_extensions(&host_count);
++	if (!host)
++		return VK_ERROR_INITIALIZATION_FAILED;
++	const char **names = calloc(create_info->enabledExtensionCount + 3, sizeof(*names));
++	uint32_t count = 0;
++	for (uint32_t i = 0; i < create_info->enabledExtensionCount; i++) {
++		const char *name = create_info->ppEnabledExtensionNames[i];
++		if (vk_has_extension(host, host_count, name))
++			names[count++] = name;
++		else if (strcmp(name, VK_KHR_ANDROID_SURFACE_EXTENSION_NAME))
++			fprintf(stderr, "ATL: Vulkan instance extension %s isn't available here, left out\n", name);
++	}
++	const char *window_extensions[] = {VK_KHR_SURFACE_EXTENSION_NAME, VK_KHR_WAYLAND_SURFACE_EXTENSION_NAME, VK_KHR_XLIB_SURFACE_EXTENSION_NAME};
++	for (size_t i = 0; i < G_N_ELEMENTS(window_extensions); i++) {
++		bool requested = false;
++		for (uint32_t j = 0; j < count; j++)
++			requested = requested || !strcmp(names[j], window_extensions[i]);
++		if (!requested && vk_has_extension(host, host_count, window_extensions[i]))
++			names[count++] = window_extensions[i];
++	}
++	VkInstanceCreateInfo info = *create_info;
++	info.enabledExtensionCount = count;
++	info.ppEnabledExtensionNames = names;
++	VkResult result = vkCreateInstance(&info, allocator, instance);
++	free(names);
++	free(host);
++	return result;
++}
++
++VkResult bionic_vkCreateDevice(VkPhysicalDevice physical_device, const VkDeviceCreateInfo *create_info, const VkAllocationCallbacks *allocator, VkDevice *device)
++{
++	uint32_t available_count = 0;
++	vkEnumerateDeviceExtensionProperties(physical_device, NULL, &available_count, NULL);
++	VkExtensionProperties *available = calloc(available_count + 1, sizeof(*available));
++	vkEnumerateDeviceExtensionProperties(physical_device, NULL, &available_count, available);
++	const char **names = calloc(create_info->enabledExtensionCount + 1, sizeof(*names));
++	uint32_t count = 0;
++	for (uint32_t i = 0; i < create_info->enabledExtensionCount; i++) {
++		const char *name = create_info->ppEnabledExtensionNames[i];
++		if (vk_has_extension(available, available_count, name))
++			names[count++] = name;
++		else
++			fprintf(stderr, "ATL: Vulkan device extension %s isn't available here, left out\n", name);
++	}
++	VkDeviceCreateInfo info = *create_info;
++	info.enabledExtensionCount = count;
++	info.ppEnabledExtensionNames = names;
++	struct atl_vk_etc2_device_features_state etc2_features;
++	atl_vk_etc2_device_features(physical_device, &info, &etc2_features);
++	VkResult result = vkCreateDevice(physical_device, &info, allocator, device);
++	atl_vk_etc2_device_features_restore(&etc2_features);
++	if (result == VK_SUCCESS) {
++		g_mutex_lock(&vk_device_lock);
++		if (!vk_device_phys)
++			vk_device_phys = g_hash_table_new(g_direct_hash, g_direct_equal);
++		g_hash_table_insert(vk_device_phys, *device, physical_device);
++		vk_physical_device = physical_device;
++		g_mutex_unlock(&vk_device_lock);
++		atl_vk_etc2_device_created(physical_device, *device);
++	}
++	free(names);
++	free(available);
++	return result;
++}
++
++void bionic_vkDestroyDevice(VkDevice device, const VkAllocationCallbacks *allocator)
++{
++	atl_vk_etc2_device_destroyed(device);
++	vk_device_forgotten(device);
++	vkDestroyDevice(device, allocator);
++}
+ 
+ VkResult bionic_vkCreateAndroidSurfaceKHR(VkInstance instance, const VkAndroidSurfaceCreateInfoKHR *pCreateInfo, const VkAllocationCallbacks *pAllocator, VkSurfaceKHR *pSurface)
+ {
+-	GdkDisplay *display = gtk_widget_get_display(pCreateInfo->window->surface_view_widget);
++	struct ANativeWindow *window = pCreateInfo->window;
++	VkResult result;
+ 
+-	if (GDK_IS_WAYLAND_DISPLAY(display)) {
++	if (window->wayland_display && window->wayland_surface) {
+ 		VkWaylandSurfaceCreateInfoKHR wayland_create_info = {
+ 			.sType = VK_STRUCTURE_TYPE_WAYLAND_SURFACE_CREATE_INFO_KHR,
+-			.display = pCreateInfo->window->wayland_display,
+-			.surface = pCreateInfo->window->wayland_surface,
++			.display = window->wayland_display,
++			.surface = window->wayland_surface,
+ 		};
+-
+-		return vkCreateWaylandSurfaceKHR(instance, &wayland_create_info, pAllocator, pSurface);
+-	} else if (GDK_IS_X11_DISPLAY(display)) {
++		result = vkCreateWaylandSurfaceKHR(instance, &wayland_create_info, pAllocator, pSurface);
++	} else if (window->x11_display) {
+ 		VkXlibSurfaceCreateInfoKHR x11_create_info = {
+ 			.sType = VK_STRUCTURE_TYPE_XLIB_SURFACE_CREATE_INFO_KHR,
+-			.dpy = pCreateInfo->window->x11_display,
+-			.window = pCreateInfo->window->egl_window,
++			.dpy = window->x11_display,
++			.window = window->egl_window,
+ 		};
+-
+-		return vkCreateXlibSurfaceKHR(instance, &x11_create_info, pAllocator, pSurface);
++		result = vkCreateXlibSurfaceKHR(instance, &x11_create_info, pAllocator, pSurface);
+ 	} else {
+-		fprintf(stderr, "bionic_vkCreateAndroidSurfaceKHR: the GDK backend is neither Wayland nor X11, no SurfaceView for you");
+-		return VK_ERROR_UNKNOWN;
++		fprintf(stderr, "ATL: Vulkan surfaces need ATL_DIRECT_EGL (a child surface of the window)\n");
++		return VK_ERROR_INITIALIZATION_FAILED;
+ 	}
++	if (result == VK_SUCCESS) {
++		ANativeWindow_acquire(window);
++		g_mutex_lock(&vk_surface_lock);
++		if (!vk_surface_windows)
++			vk_surface_windows = g_hash_table_new(g_int64_hash, g_int64_equal);
++		VkSurfaceKHR *key = g_new(VkSurfaceKHR, 1);
++		*key = *pSurface;
++		g_hash_table_insert(vk_surface_windows, key, window);
++		g_mutex_unlock(&vk_surface_lock);
++	}
++	return result;
+ }
+ 
+-VkResult bionic_vkCreateInstance(VkInstanceCreateInfo *pCreateInfo, const VkAllocationCallbacks *pAllocator, VkInstance *pInstance)
++void bionic_vkDestroySurfaceKHR(VkInstance instance, VkSurfaceKHR surface, const VkAllocationCallbacks *allocator)
+ {
+-	int original_extension_count = pCreateInfo->enabledExtensionCount;
+-	int new_extension_count = original_extension_count + 2;
+-	const char **enabled_exts = malloc(new_extension_count * sizeof(char *));
+-	memcpy(enabled_exts, pCreateInfo->ppEnabledExtensionNames, original_extension_count * sizeof(char *));
+-	enabled_exts[original_extension_count] = "VK_KHR_wayland_surface";
+-	enabled_exts[original_extension_count + 1] = "VK_KHR_xlib_surface";
++	struct ANativeWindow *window = NULL;
++	gpointer key = NULL;
++	g_mutex_lock(&vk_surface_lock);
++	if (vk_surface_windows && g_hash_table_lookup_extended(vk_surface_windows, &surface, &key, (gpointer *)&window))
++		g_hash_table_remove(vk_surface_windows, &surface);
++	g_mutex_unlock(&vk_surface_lock);
++	vkDestroySurfaceKHR(instance, surface, allocator);
++	g_free(key);
++	if (window)
++		ANativeWindow_release(window);
++}
+ 
+-	pCreateInfo->enabledExtensionCount = new_extension_count;
+-	pCreateInfo->ppEnabledExtensionNames = enabled_exts;
+-	return vkCreateInstance(pCreateInfo, pAllocator, pInstance);
++/* Wayland leaves the extent to the app (0xFFFFFFFF); Android reports the window's size, and apps
++ * size their swapchain from it. */
++static void vk_fill_current_extent(VkSurfaceKHR surface, VkSurfaceCapabilitiesKHR *capabilities)
++{
++	if (capabilities->currentExtent.width != UINT32_MAX)
++		return;
++	struct ANativeWindow *window = NULL;
++	g_mutex_lock(&vk_surface_lock);
++	if (vk_surface_windows)
++		window = g_hash_table_lookup(vk_surface_windows, &surface);
++	g_mutex_unlock(&vk_surface_lock);
++	if (!window)
++		return;
++	uint32_t width = __atomic_load_n(&window->width, __ATOMIC_ACQUIRE);
++	uint32_t height = __atomic_load_n(&window->height, __ATOMIC_ACQUIRE);
++	capabilities->currentExtent.width = CLAMP(width, capabilities->minImageExtent.width, capabilities->maxImageExtent.width);
++	capabilities->currentExtent.height = CLAMP(height, capabilities->minImageExtent.height, capabilities->maxImageExtent.height);
+ }
+ 
+-PFN_vkVoidFunction bionic_vkGetInstanceProcAddr(VkInstance instance, const char *pName)
++VkResult bionic_vkGetPhysicalDeviceSurfaceCapabilitiesKHR(VkPhysicalDevice physical_device, VkSurfaceKHR surface, VkSurfaceCapabilitiesKHR *capabilities)
++{
++	VkResult result = vkGetPhysicalDeviceSurfaceCapabilitiesKHR(physical_device, surface, capabilities);
++	if (result == VK_SUCCESS)
++		vk_fill_current_extent(surface, capabilities);
++	return result;
++}
++
++VkResult bionic_vkGetPhysicalDeviceSurfaceCapabilities2KHR(VkPhysicalDevice physical_device, const VkPhysicalDeviceSurfaceInfo2KHR *surface_info, VkSurfaceCapabilities2KHR *capabilities)
++{
++	VkResult result = vkGetPhysicalDeviceSurfaceCapabilities2KHR(physical_device, surface_info, capabilities);
++	if (result == VK_SUCCESS)
++		vk_fill_current_extent(surface_info->surface, &capabilities->surfaceCapabilities);
++	return result;
++}
++
++/* Device memory. Desktop GPUs have their own, often small, video memory, and an allocation there
++ * fails once it is full (NVIDIA's GL driver pages out instead). Android GPUs share system memory,
++ * and Roblox aborts on a failed allocation (OutOfMemoryGraphics). A failed device-local allocation
++ * is retried in system memory, in a memory type the resource allows: the one a dedicated
++ * allocation names, or else the one whose requirements this thread asked for last. */
++static PFN_vkAllocateMemory real_allocate_memory;
++static PFN_vkGetImageMemoryRequirements real_image_requirements;
++static PFN_vkGetBufferMemoryRequirements real_buffer_requirements;
++static PFN_vkGetImageMemoryRequirements2 real_image_requirements2;
++static PFN_vkGetBufferMemoryRequirements2 real_buffer_requirements2;
++static __thread uint32_t last_memory_type_bits;
++
++static void VKAPI_CALL wrapped_image_requirements(VkDevice device, VkImage image, VkMemoryRequirements *requirements)
++{
++	real_image_requirements(device, image, requirements);
++	last_memory_type_bits = requirements->memoryTypeBits;
++}
++
++static void VKAPI_CALL wrapped_buffer_requirements(VkDevice device, VkBuffer buffer, VkMemoryRequirements *requirements)
++{
++	real_buffer_requirements(device, buffer, requirements);
++	last_memory_type_bits = requirements->memoryTypeBits;
++}
++
++static void VKAPI_CALL wrapped_image_requirements2(VkDevice device, const VkImageMemoryRequirementsInfo2 *info, VkMemoryRequirements2 *requirements)
++{
++	real_image_requirements2(device, info, requirements);
++	last_memory_type_bits = requirements->memoryRequirements.memoryTypeBits;
++}
++
++static void VKAPI_CALL wrapped_buffer_requirements2(VkDevice device, const VkBufferMemoryRequirementsInfo2 *info, VkMemoryRequirements2 *requirements)
+ {
+-	if (__unlikely__(!strcmp(pName, "vkCreateInstance")))
+-		return (PFN_vkVoidFunction)bionic_vkCreateInstance;
++	real_buffer_requirements2(device, info, requirements);
++	last_memory_type_bits = requirements->memoryRequirements.memoryTypeBits;
++}
+ 
+-	return vkGetInstanceProcAddr(instance, pName);
++/* The memory types the allocation's resource may use, 0 if unknown. */
++static uint32_t allowed_memory_types(VkDevice device, const VkMemoryAllocateInfo *info)
++{
++	for (const VkBaseInStructure *next = info->pNext; next; next = next->pNext) {
++		if (next->sType != VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO)
++			continue;
++		const VkMemoryDedicatedAllocateInfo *dedicated = (const VkMemoryDedicatedAllocateInfo *)next;
++		VkMemoryRequirements requirements = {0};
++		if (dedicated->image && real_image_requirements)
++			real_image_requirements(device, dedicated->image, &requirements);
++		else if (dedicated->buffer && real_buffer_requirements)
++			real_buffer_requirements(device, dedicated->buffer, &requirements);
++		return requirements.memoryTypeBits;
++	}
++	/* a block for several resources: only trusted when it fits the type the app picked */
++	uint32_t bits = last_memory_type_bits;
++	return (bits & (1u << info->memoryTypeIndex)) ? bits : 0;
++}
++
++static uint32_t system_memory_type(VkDevice device, const VkMemoryAllocateInfo *info)
++{
++	VkPhysicalDevice phys = vk_physical_device_for(device);
++	if (!phys)
++		return UINT32_MAX;
++	VkPhysicalDeviceMemoryProperties properties;
++	vkGetPhysicalDeviceMemoryProperties(phys, &properties);
++	if (info->memoryTypeIndex >= properties.memoryTypeCount)
++		return UINT32_MAX;
++	VkMemoryType failed = properties.memoryTypes[info->memoryTypeIndex];
++	if (!(failed.propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT))
++		return UINT32_MAX;
++	VkMemoryPropertyFlags needed = failed.propertyFlags & ~(VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT);
++	uint32_t allowed = allowed_memory_types(device, info);
++	uint32_t best = UINT32_MAX;
++	for (uint32_t i = 0; i < properties.memoryTypeCount; i++) {
++		VkMemoryPropertyFlags flags = properties.memoryTypes[i].propertyFlags;
++		if (!(allowed & (1u << i)) || properties.memoryTypes[i].heapIndex == failed.heapIndex ||
++		    (flags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) || (flags & needed) != needed)
++			continue;
++		/* the plainest type that has what the app asked for */
++		if (best == UINT32_MAX || __builtin_popcount(flags) < __builtin_popcount(properties.memoryTypes[best].propertyFlags))
++			best = i;
++	}
++	return best;
++}
++
++static VkResult VKAPI_CALL wrapped_allocate_memory(VkDevice device, const VkMemoryAllocateInfo *info, const VkAllocationCallbacks *allocator, VkDeviceMemory *memory)
++{
++	VkResult result = real_allocate_memory(device, info, allocator, memory);
++	if (result != VK_ERROR_OUT_OF_DEVICE_MEMORY || !vk_physical_device_for(device))
++		return result;
++	uint32_t fallback = system_memory_type(device, info);
++	if (fallback == UINT32_MAX) {
++		fprintf(stderr, "ATL: Vulkan video memory is full: %" PRIu64 " bytes of type %u, no system memory type for it\n", (uint64_t)info->allocationSize, info->memoryTypeIndex);
++		return result;
++	}
++	VkMemoryAllocateInfo retry = *info;
++	retry.memoryTypeIndex = fallback;
++	result = real_allocate_memory(device, &retry, allocator, memory);
++	fprintf(stderr, "ATL: Vulkan video memory is full: %" PRIu64 " bytes of type %u put in system memory (type %u): %d\n", (uint64_t)info->allocationSize, info->memoryTypeIndex, fallback, result);
++	return result;
++}
++
++static PFN_vkDestroyDevice real_destroy_device;
++
++static void VKAPI_CALL wrapped_destroy_device(VkDevice device, const VkAllocationCallbacks *allocator)
++{
++	vk_device_forgotten(device);
++	(real_destroy_device ? real_destroy_device : vkDestroyDevice)(device, allocator);
++}
++
++/* Wayland Vulkan WSI does not generate VK_ERROR_OUT_OF_DATE_KHR on its own when a child
++ * subsurface's GTK widget resizes (currentExtent is 0xFFFFFFFF). Track each swapchain's extent
++ * against its ANativeWindow and report VK_ERROR_OUT_OF_DATE_KHR once the window size changes,
++ * so fullscreen <-> windowed transitions always resize the swapchain instead of spilling. */
++static PFN_vkCreateSwapchainKHR real_create_swapchain;
++static PFN_vkDestroySwapchainKHR real_destroy_swapchain;
++static PFN_vkAcquireNextImageKHR real_acquire_next_image;
++static PFN_vkQueuePresentKHR real_queue_present;
++
++static VkResult VKAPI_CALL wrapped_create_swapchain(VkDevice device, const VkSwapchainCreateInfoKHR *create_info, const VkAllocationCallbacks *allocator, VkSwapchainKHR *swapchain)
++{
++	VkResult result = real_create_swapchain(device, create_info, allocator, swapchain);
++	if (result == VK_SUCCESS && swapchain && *swapchain) {
++		struct ANativeWindow *win = NULL;
++		g_mutex_lock(&vk_surface_lock);
++		if (vk_surface_windows)
++			win = g_hash_table_lookup(vk_surface_windows, &create_info->surface);
++		if (win) {
++			ANativeWindow_acquire(win);
++			if (!vk_swapchains)
++				vk_swapchains = g_hash_table_new_full(g_int64_hash, g_int64_equal, g_free, vk_swapchain_info_free);
++			VkSwapchainKHR *key = g_new(VkSwapchainKHR, 1);
++			*key = *swapchain;
++			struct vk_swapchain_info *info = g_new(struct vk_swapchain_info, 1);
++			*info = (struct vk_swapchain_info){
++				.device = device,
++				.window = win,
++				.width = create_info->imageExtent.width,
++				.height = create_info->imageExtent.height,
++			};
++			g_hash_table_replace(vk_swapchains, key, info);
++		}
++		g_mutex_unlock(&vk_surface_lock);
++	}
++	return result;
++}
++
++static void VKAPI_CALL wrapped_destroy_swapchain(VkDevice device, VkSwapchainKHR swapchain, const VkAllocationCallbacks *allocator)
++{
++	if (swapchain) {
++		g_mutex_lock(&vk_surface_lock);
++		if (vk_swapchains)
++			g_hash_table_remove(vk_swapchains, &swapchain);
++		g_mutex_unlock(&vk_surface_lock);
++	}
++	real_destroy_swapchain(device, swapchain, allocator);
++}
++
++static VkResult VKAPI_CALL wrapped_acquire_next_image(VkDevice device, VkSwapchainKHR swapchain, uint64_t timeout, VkSemaphore semaphore, VkFence fence, uint32_t *image_index)
++{
++	if (vk_swapchain_size_mismatched(swapchain))
++		return VK_ERROR_OUT_OF_DATE_KHR;
++	return real_acquire_next_image(device, swapchain, timeout, semaphore, fence, image_index);
++}
++
++static VkResult VKAPI_CALL wrapped_queue_present(VkQueue queue, const VkPresentInfoKHR *present_info)
++{
++	VkResult result = real_queue_present(queue, present_info);
++	if ((result == VK_SUCCESS || result == VK_SUBOPTIMAL_KHR) && present_info) {
++		for (uint32_t i = 0; i < present_info->swapchainCount; i++) {
++			if (vk_swapchain_size_mismatched(present_info->pSwapchains[i]))
++				return VK_ERROR_OUT_OF_DATE_KHR;
++		}
++	}
++	return result;
++}
++
++/* device level functions ATL wraps, whichever way the app looks them up */
++static PFN_vkVoidFunction memory_and_present_override(const char *name, PFN_vkVoidFunction function)
++{
++	if (!function)
++		return function;
++	if (!strcmp(name, "vkDestroyDevice")) {
++		real_destroy_device = (PFN_vkDestroyDevice)function;
++		return (PFN_vkVoidFunction)wrapped_destroy_device;
++	}
++	if (!strcmp(name, "vkCreateSwapchainKHR")) {
++		real_create_swapchain = (PFN_vkCreateSwapchainKHR)function;
++		return (PFN_vkVoidFunction)wrapped_create_swapchain;
++	}
++	if (!strcmp(name, "vkDestroySwapchainKHR")) {
++		real_destroy_swapchain = (PFN_vkDestroySwapchainKHR)function;
++		return (PFN_vkVoidFunction)wrapped_destroy_swapchain;
++	}
++	if (!strcmp(name, "vkAcquireNextImageKHR")) {
++		real_acquire_next_image = (PFN_vkAcquireNextImageKHR)function;
++		return (PFN_vkVoidFunction)wrapped_acquire_next_image;
++	}
++	if (!strcmp(name, "vkQueuePresentKHR")) {
++		real_queue_present = (PFN_vkQueuePresentKHR)function;
++		return (PFN_vkVoidFunction)wrapped_queue_present;
++	}
++	if (!strcmp(name, "vkAllocateMemory")) {
++		real_allocate_memory = (PFN_vkAllocateMemory)function;
++		return (PFN_vkVoidFunction)wrapped_allocate_memory;
++	}
++	if (!strcmp(name, "vkGetImageMemoryRequirements")) {
++		real_image_requirements = (PFN_vkGetImageMemoryRequirements)function;
++		return (PFN_vkVoidFunction)wrapped_image_requirements;
++	}
++	if (!strcmp(name, "vkGetBufferMemoryRequirements")) {
++		real_buffer_requirements = (PFN_vkGetBufferMemoryRequirements)function;
++		return (PFN_vkVoidFunction)wrapped_buffer_requirements;
++	}
++	if (!strcmp(name, "vkGetImageMemoryRequirements2") || !strcmp(name, "vkGetImageMemoryRequirements2KHR")) {
++		real_image_requirements2 = (PFN_vkGetImageMemoryRequirements2)function;
++		return (PFN_vkVoidFunction)wrapped_image_requirements2;
++	}
++	if (!strcmp(name, "vkGetBufferMemoryRequirements2") || !strcmp(name, "vkGetBufferMemoryRequirements2KHR")) {
++		real_buffer_requirements2 = (PFN_vkGetBufferMemoryRequirements2)function;
++		return (PFN_vkVoidFunction)wrapped_buffer_requirements2;
++	}
++	return function;
++}
++
++static PFN_vkVoidFunction device_override(const char *name, PFN_vkVoidFunction function)
++{
++	return atl_vk_etc2_wrap(name, memory_and_present_override(name, function));
++}
++
++PFN_vkVoidFunction bionic_vkGetDeviceProcAddr(VkDevice device, const char *pName)
++{
++	return device_override(pName, vkGetDeviceProcAddr(device, pName));
++}
++
++PFN_vkVoidFunction bionic_vkGetInstanceProcAddr(VkInstance instance, const char *pName)
++{
++	static const struct {
++		const char *name;
++		PFN_vkVoidFunction function;
++	} overrides[] = {
++		{"vkCreateAndroidSurfaceKHR", (PFN_vkVoidFunction)bionic_vkCreateAndroidSurfaceKHR},
++		{"vkCreateDevice", (PFN_vkVoidFunction)bionic_vkCreateDevice},
++		{"vkCreateInstance", (PFN_vkVoidFunction)bionic_vkCreateInstance},
++		{"vkDestroySurfaceKHR", (PFN_vkVoidFunction)bionic_vkDestroySurfaceKHR},
++		{"vkEnumerateInstanceExtensionProperties", (PFN_vkVoidFunction)bionic_vkEnumerateInstanceExtensionProperties},
++		{"vkGetDeviceProcAddr", (PFN_vkVoidFunction)bionic_vkGetDeviceProcAddr},
++		{"vkGetInstanceProcAddr", (PFN_vkVoidFunction)bionic_vkGetInstanceProcAddr},
++		{"vkGetPhysicalDeviceSurfaceCapabilities2KHR", (PFN_vkVoidFunction)bionic_vkGetPhysicalDeviceSurfaceCapabilities2KHR},
++		{"vkGetPhysicalDeviceSurfaceCapabilitiesKHR", (PFN_vkVoidFunction)bionic_vkGetPhysicalDeviceSurfaceCapabilitiesKHR},
++	};
++	for (size_t i = 0; i < G_N_ELEMENTS(overrides); i++) {
++		if (!strcmp(pName, overrides[i].name))
++			return overrides[i].function;
++	}
++	return device_override(pName, vkGetInstanceProcAddr(instance, pName));
+ }
+ 
+ // FIXME 2: this BLATANTLY belongs elsewhere
+@@ -615,3 +1297,11 @@ void ANativeActivity_setWindowFormat(ANativeActivity *activity, int32_t format)
+ {
+ 	printf("STUB: %s called\n", __func__);
+ }
++
++struct AHardwareBuffer;
++
++/* No AHardwareBuffer is ever handed out by ATL yet (AImage_getHardwareBuffer and
++ * AHardwareBuffer_allocate are unsupported), so there is nothing to count. */
++void AHardwareBuffer_acquire(struct AHardwareBuffer *buffer) {}
++
++void AHardwareBuffer_release(struct AHardwareBuffer *buffer) {}

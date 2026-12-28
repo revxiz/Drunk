@@ -1,14 +1,12 @@
 <!-- Replace with your project banner image -->
-<!-- [![Drunk — Roblox on Linux](assets/drunk-cover.png)](https://github.com/<your-username>/drunk) -->
+<!-- [![Drunk — Roblox on Linux](assets/drunk-cover.png)](https://github.com/revxiz/Drunk) -->
 
 [![Discord](https://img.shields.io/badge/Discord-Join%20Server-5865F2?logo=discord&logoColor=white)](https://discord.gg/Hp24EJksZG)
 [![Platform](https://img.shields.io/badge/Platform-Linux%20(x86__64)-FCC624?logo=linux&logoColor=black)](#get-up-and-running)
-[![Built with Rust](https://img.shields.io/badge/Built%20with-Rust-000000?logo=rust&logoColor=white)](#building-from-source)
-[![UI](https://img.shields.io/badge/UI-GTK%204-4A86CF?logo=gtk&logoColor=white)](#repository-layout)
-<!-- Uncomment and update once your repository is public:
-[![Stars](https://img.shields.io/github/stars/<your-username>/drunk)](https://github.com/<your-username>/drunk/stargazers)
-[![License](https://img.shields.io/github/license/<your-username>/drunk)](LICENSE)
--->
+[![Built with Rust](https://img.shields.io/badge/Built%20with-Rust-000000?logo=rust&logoColor=white)](#get-up-and-running)
+[![UI](https://img.shields.io/badge/UI-GTK%204-4A86CF?logo=gtk&logoColor=white)](#what-is-drunk)
+[![Stars](https://img.shields.io/github/stars/revxiz/Drunk)](https://github.com/revxiz/Drunk/stargazers)
+[![License](https://img.shields.io/github/license/revxiz/Drunk)](LICENSE)
 
 # Drunk: Run the official Roblox app on Linux.
 
@@ -55,5 +53,3 @@ cd Drunk
 ### Credits
 1. Me
 2. Claude Opus 5.6
-
-

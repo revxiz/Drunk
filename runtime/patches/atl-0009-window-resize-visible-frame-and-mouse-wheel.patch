@@ -1,0 +1,1038 @@
+diff --git a/src/api-impl-jni/views/android_view_View.c b/src/api-impl-jni/views/android_view_View.c
+index cdfb8607..58b5f718 100644
+--- a/src/api-impl-jni/views/android_view_View.c
++++ b/src/api-impl-jni/views/android_view_View.c
+@@ -6,9 +6,14 @@
+ #include "../defines.h"
+ #include "../util.h"
+ 
++#include "../app_quirks/roblox.h"
+ #include "../views/AndroidLayout.h"
++#include "../views/pointer_capture.h"
++#include "../views/pointer_capture_logic.h"
+ #include "../widgets/WrapperWidget.h"
+ 
++extern GtkWindow *window;
++
+ #include "../generated_headers/android_view_MotionEvent.h"
+ #include "../generated_headers/android_view_View.h"
+ 
+@@ -31,6 +36,16 @@ enum {
+ 
+ #define SOURCE_TOUCHSCREEN   0x1002
+ #define SOURCE_CLASS_POINTER 0x2
++#define SOURCE_MOUSE         0x2002
++
++#define ACTION_BUTTON_PRESS   11
++#define ACTION_BUTTON_RELEASE 12
++
++#define BUTTON_PRIMARY   (1 << 0)
++#define BUTTON_SECONDARY (1 << 1)
++#define BUTTON_TERTIARY  (1 << 2)
++#define BUTTON_BACK      (1 << 3)
++#define BUTTON_FORWARD   (1 << 4)
+ 
+ #define MAX_POINTERS         50
+ 
+@@ -98,7 +113,7 @@ bool view_dispatch_motionevent(JNIEnv *env, WrapperWidget *wrapper, GtkPropagati
+ 			synthetic_propagation_failed = NULL;
+ 			ret = (*env)->CallBooleanMethod(env, this, handle_cache.view.dispatchTouchEvent, motion_event);
+ 			if ((*env)->ExceptionCheck(env))
+-				(*env)->ExceptionDescribe(env);
++				atl_report_exception(env);
+ 		}
+ 		if (synthetic_propagation_failed) {
+ 			// The app tried to synthetically propagate the event to a GTK widget, but that is not possible in GTK4,
+@@ -127,7 +142,7 @@ bool view_dispatch_motionevent(JNIEnv *env, WrapperWidget *wrapper, GtkPropagati
+ 	}
+ 
+ 	if ((*env)->ExceptionCheck(env))
+-		(*env)->ExceptionDescribe(env);
++		atl_report_exception(env);
+ 
+ 	if (action == ACTION_UP || action == ACTION_CANCEL)
+ 		wrapper->intercepting_touch = false;
+@@ -138,7 +153,7 @@ bool view_dispatch_motionevent(JNIEnv *env, WrapperWidget *wrapper, GtkPropagati
+ 	return ret;
+ }
+ 
+-static bool call_ontouch_callback(WrapperWidget *wrapper, int action, struct pointer pointers[MAX_POINTERS], GPtrArray *pointer_indices, GtkPropagationPhase phase, guint32 timestamp, GdkEvent *event)
++static bool call_ontouch_callback(WrapperWidget *wrapper, int action, int source, int button_state, struct pointer pointers[MAX_POINTERS], GPtrArray *pointer_indices, GtkPropagationPhase phase, guint32 timestamp, GdkEvent *event)
+ {
+ 	bool ret;
+ 	JNIEnv *env = get_jni_env();
+@@ -153,7 +168,8 @@ static bool call_ontouch_callback(WrapperWidget *wrapper, int action, struct poi
+ 		(*env)->SetFloatArrayRegion(env, coords, 4 * i, 4, &pointer->coord_x);
+ 	}
+ 
+-	jobject motion_event = (*env)->NewObject(env, handle_cache.motion_event.class, handle_cache.motion_event.constructor, SOURCE_TOUCHSCREEN, action, timestamp, ids, coords);
++	jobject motion_event = (*env)->NewObject(env, handle_cache.motion_event.class, handle_cache.motion_event.constructor, source, action, (jlong)timestamp, ids, coords);
++	_SET_INT_FIELD(motion_event, "buttonState", button_state);
+ 
+ 	ret = view_dispatch_motionevent(env, wrapper, phase, motion_event, event, action);
+ 
+@@ -165,10 +181,22 @@ static bool call_ontouch_callback(WrapperWidget *wrapper, int action, struct poi
+ static void call_hover_callback(jobject this, int action, float x, float y, float raw_x, float raw_y)
+ {
+ 	JNIEnv *env = get_jni_env();
+-	jobject motion_event = (*env)->NewObject(env, handle_cache.motion_event.class, handle_cache.motion_event.constructor_single, SOURCE_CLASS_POINTER, action, 0, x, y, x, y);
+-	(*env)->CallBooleanMethod(env, this, handle_cache.view.dispatchHoverEvent, motion_event);
++	jobject motion_event = (*env)->NewObject(env, handle_cache.motion_event.class, handle_cache.motion_event.constructor_single, SOURCE_MOUSE, action, (jlong)0, x, y, raw_x, raw_y);
++	/* goes to dispatchHoverEvent first, then to generic motion listeners, as on Android */
++	(*env)->CallBooleanMethod(env, this, handle_cache.view.dispatchGenericMotionEvent, motion_event);
+ 	if ((*env)->ExceptionCheck(env))
+-		(*env)->ExceptionDescribe(env);
++		atl_report_exception(env);
++	(*env)->CallVoidMethod(env, this, handle_cache.view.updatePointerIcon, motion_event);
++	if ((*env)->ExceptionCheck(env))
++		atl_report_exception(env);
++	(*env)->DeleteLocalRef(env, motion_event);
++}
++
++static void clamp_to_widget_bounds(GtkWidget *widget, WrapperWidget *wrapper, double *x, double *y)
++{
++	int width = wrapper->real_width > 0 ? wrapper->real_width : gtk_widget_get_width(widget);
++	int height = wrapper->real_height > 0 ? wrapper->real_height : gtk_widget_get_height(widget);
++	atl_clamp_to_viewport(x, y, width, height);
+ }
+ 
+ static void transform_coords_to_widget_relative(GtkWidget *widget, double *x, double *y)
+@@ -202,6 +230,258 @@ void remove_pointer_fast(GPtrArray *pointer_indices, struct pointer *pointer)
+ 
+ static bool action_up_already_handled = false;
+ 
++/* Mice follow Android's mouse model instead of pretending to be a finger: the first
++ * pressed button starts a DOWN/MOVE/UP stream (SOURCE_MOUSE, TOOL_TYPE_MOUSE, buttonState
++ * set; any held button drags), and every button change is also reported as
++ * ACTION_BUTTON_PRESS/RELEASE to the view that took the press. The state is updated once
++ * per GdkEvent, which GTK hands to every controller along the propagation path. */
++static int mouse_button_state;
++static int mouse_button_state_before;
++static int mouse_action_button;
++static GdkEvent *mouse_state_event;
++static bool mouse_button_event_handled;
++static WrapperWidget *mouse_target;
++
++static bool is_mouse_event(GdkEvent *event)
++{
++	GdkEventType type = gdk_event_get_event_type(event);
++	if (type != GDK_BUTTON_PRESS && type != GDK_BUTTON_RELEASE && type != GDK_MOTION_NOTIFY)
++		return false;
++	GdkDevice *device = gdk_event_get_device(event);
++	if (!device)
++		return false;
++	GdkInputSource source = gdk_device_get_source(device);
++	return source == GDK_SOURCE_MOUSE || source == GDK_SOURCE_TOUCHPAD || source == GDK_SOURCE_TRACKPOINT;
++}
++
++static int android_mouse_button(guint button)
++{
++	switch (button) {
++		case GDK_BUTTON_PRIMARY:
++			return BUTTON_PRIMARY;
++		case GDK_BUTTON_SECONDARY:
++			return BUTTON_SECONDARY;
++		case GDK_BUTTON_MIDDLE:
++			return BUTTON_TERTIARY;
++		case 8:
++			return BUTTON_BACK;
++		case 9:
++			return BUTTON_FORWARD;
++		default:
++			return 0;
++	}
++}
++
++#define MAGIC_SCROLL_FACTOR 32
++
++int atl_mouse_button_state(void)
++{
++	return mouse_button_state;
++}
++
++static void update_mouse_state(GdkEvent *event)
++{
++	if (event == mouse_state_event)
++		return;
++	if (mouse_state_event)
++		gdk_event_unref(mouse_state_event);
++	mouse_state_event = gdk_event_ref(event);
++	mouse_button_state_before = mouse_button_state;
++	mouse_action_button = 0;
++	mouse_button_event_handled = false;
++
++	switch (gdk_event_get_event_type(event)) {
++		case GDK_BUTTON_PRESS:
++			mouse_action_button = android_mouse_button(gdk_button_event_get_button(event));
++			mouse_button_state |= mouse_action_button;
++			break;
++		case GDK_BUTTON_RELEASE:
++			mouse_action_button = android_mouse_button(gdk_button_event_get_button(event));
++			mouse_button_state &= ~mouse_action_button;
++			break;
++		default: {
++			/* resync from the modifier mask so a release we never saw can't leave a button stuck */
++			GdkModifierType mask = gdk_event_get_modifier_state(event);
++			int state = mouse_button_state & (BUTTON_BACK | BUTTON_FORWARD);
++			if (mask & GDK_BUTTON1_MASK)
++				state |= BUTTON_PRIMARY;
++			if (mask & GDK_BUTTON3_MASK)
++				state |= BUTTON_SECONDARY;
++			if (mask & GDK_BUTTON2_MASK)
++				state |= BUTTON_TERTIARY;
++			mouse_button_state = state;
++		}
++	}
++}
++
++/* ACTION_BUTTON_PRESS/RELEASE are generic motion events on Android */
++static bool dispatch_mouse_button_event(JNIEnv *env, WrapperWidget *wrapper, int action, GdkEvent *event)
++{
++	double raw_x, raw_y;
++	gdk_event_get_position(event, &raw_x, &raw_y);
++	double x = raw_x, y = raw_y;
++	transform_coords_to_widget_relative(GTK_WIDGET(wrapper), &x, &y);
++	clamp_to_widget_bounds(GTK_WIDGET(wrapper), wrapper, &x, &y);
++	jobject motion_event = (*env)->NewObject(env, handle_cache.motion_event.class, handle_cache.motion_event.constructor_single,
++	                                         SOURCE_MOUSE, action, (jlong)gdk_event_get_time(event), (jfloat)x, (jfloat)y, (jfloat)raw_x, (jfloat)raw_y);
++	_SET_INT_FIELD(motion_event, "buttonState", mouse_button_state);
++	_SET_INT_FIELD(motion_event, "actionButton", roblox_action_button(mouse_action_button));
++	bool ret = (*env)->CallBooleanMethod(env, wrapper->jobj, handle_cache.view.dispatchGenericMotionEvent, motion_event);
++	if ((*env)->ExceptionCheck(env))
++		atl_report_exception(env);
++	(*env)->DeleteLocalRef(env, motion_event);
++	return ret;
++}
++
++static void set_mouse_target(WrapperWidget *wrapper)
++{
++	if (mouse_target)
++		g_object_remove_weak_pointer(G_OBJECT(mouse_target), (gpointer *)&mouse_target);
++	mouse_target = wrapper;
++	if (mouse_target)
++		g_object_add_weak_pointer(G_OBJECT(mouse_target), (gpointer *)&mouse_target);
++}
++
++/* Intercepts mouse buttons, motion, and scroll at window capture phase while pointer capture is
++ * active, routing buttons and scroll to dispatchCapturedPointerEvent and suppressing absolute
++ * motion so nothing leaks into onTouch / onGenericMotion. */
++bool atl_mouse_handle_captured_event(GdkEvent *event)
++{
++	GdkEventType event_type = gdk_event_get_event_type(event);
++	if (event_type == GDK_SCROLL) {
++		atl_pointer_capture_sync();
++		if (!atl_pointer_capture_active())
++			return false;
++		double dx = 0.0, dy = 0.0;
++		switch (gdk_scroll_event_get_direction(event)) {
++			case GDK_SCROLL_SMOOTH:
++				gdk_scroll_event_get_deltas(event, &dx, &dy);
++				if (gdk_scroll_event_get_unit(event) == GDK_SCROLL_UNIT_SURFACE) {
++					dx /= MAGIC_SCROLL_FACTOR;
++					dy /= MAGIC_SCROLL_FACTOR;
++				}
++				break;
++			case GDK_SCROLL_UP:
++				dy = -1.0;
++				break;
++			case GDK_SCROLL_DOWN:
++				dy = 1.0;
++				break;
++			case GDK_SCROLL_LEFT:
++				dx = -1.0;
++				break;
++			case GDK_SCROLL_RIGHT:
++				dx = 1.0;
++				break;
++			default:
++				return true;
++		}
++		JNIEnv *env = atl_push_local_frame();
++		bool handled = atl_pointer_capture_dispatch_scroll(env, event, dx, dy);
++		atl_pop_local_frame(env);
++		if (!handled && !atl_pointer_capture_active())
++			return false;
++		return true;
++	}
++	if (!is_mouse_event(event))
++		return false;
++	update_mouse_state(event);
++	atl_pointer_capture_sync();
++	if (!atl_pointer_capture_active())
++		return false;
++	if (event_type == GDK_BUTTON_PRESS || event_type == GDK_BUTTON_RELEASE) {
++		if (mouse_action_button && !mouse_button_event_handled) {
++			mouse_button_event_handled = true;
++			JNIEnv *env = atl_push_local_frame();
++			bool handled = atl_pointer_capture_dispatch_button(env, event, event_type == GDK_BUTTON_PRESS,
++			                                                   mouse_action_button, mouse_button_state, mouse_button_state_before);
++			atl_pop_local_frame(env);
++			if (!handled && !atl_pointer_capture_active()) {
++				/* Captured listener rejected this event and released capture (e.g. LockCenter
++				 * ended right as a button was released); let the normal path deliver it so
++				 * the button cannot stay stuck down in the app. */
++				mouse_button_event_handled = false;
++				return false;
++			}
++		}
++		if (event_type == GDK_BUTTON_RELEASE && !mouse_button_state) {
++			set_mouse_target(NULL);
++			if (pointer_indices && pointers[1].id)
++				remove_pointer_fast(pointer_indices, &pointers[1]);
++		}
++	}
++	return true;
++}
++
++/* Releases any held mouse buttons cleanly when the window loses focus or changes fullscreen
++ * state, so right-drag / left-click cannot stay stuck down in apps like Roblox. */
++void atl_mouse_release_held_buttons(void)
++{
++	int held = mouse_button_state;
++	mouse_button_state = 0;
++	mouse_button_state_before = 0;
++	mouse_action_button = 0;
++	mouse_button_event_handled = false;
++	if (!held) {
++		set_mouse_target(NULL);
++		if (pointer_indices && pointers[1].id)
++			remove_pointer_fast(pointer_indices, &pointers[1]);
++		return;
++	}
++	static const int buttons[] = {BUTTON_PRIMARY, BUTTON_SECONDARY, BUTTON_TERTIARY, BUTTON_BACK, BUTTON_FORWARD};
++	JNIEnv *env = atl_push_local_frame();
++	int remaining = held;
++	jlong time_ms = (jlong)(g_get_monotonic_time() / 1000);
++	for (size_t i = 0; i < ARRAY_SIZE(buttons); i++) {
++		int btn = buttons[i];
++		if (!(remaining & btn))
++			continue;
++		int before = remaining;
++		remaining &= ~btn;
++		if (atl_pointer_capture_active()) {
++			atl_pointer_capture_dispatch_button(env, NULL, false, btn, remaining, before);
++		} else if (mouse_target && mouse_target->jobj) {
++			float x = pointers[1].id ? pointers[1].coord_x : (float)mouse_target->hover_x;
++			float y = pointers[1].id ? pointers[1].coord_y : (float)mouse_target->hover_y;
++			jobject rel = (*env)->NewObject(env, handle_cache.motion_event.class, handle_cache.motion_event.constructor_single,
++			                                SOURCE_MOUSE, ACTION_BUTTON_RELEASE, time_ms, x, y, x, y);
++			_SET_INT_FIELD(rel, "buttonState", remaining);
++			_SET_INT_FIELD(rel, "actionButton", roblox_action_button(btn));
++			(*env)->CallBooleanMethod(env, mouse_target->jobj, handle_cache.view.dispatchGenericMotionEvent, rel);
++			if ((*env)->ExceptionCheck(env))
++				atl_report_exception(env);
++			(*env)->DeleteLocalRef(env, rel);
++		}
++	}
++	if (!atl_pointer_capture_active() && mouse_target && mouse_target->jobj && pointer_indices && pointers[1].id) {
++		call_ontouch_callback(mouse_target, ACTION_UP, SOURCE_MOUSE, 0, pointers, pointer_indices, GTK_PHASE_BUBBLE, (guint32)time_ms, NULL);
++	}
++	atl_pop_local_frame(env);
++	set_mouse_target(NULL);
++	if (pointer_indices && pointers[1].id)
++		remove_pointer_fast(pointer_indices, &pointers[1]);
++}
++
++/* Sends the button change of this event once: to the view that took the press, or else
++ * to views from the innermost outwards until one handles it. */
++static bool mouse_button_event_once(JNIEnv *env, WrapperWidget *wrapper, GtkPropagationPhase phase, int action, GdkEvent *event)
++{
++	if (mouse_button_event_handled)
++		return true;
++	if (mouse_target) {
++		mouse_button_event_handled = true;
++		dispatch_mouse_button_event(env, mouse_target, action, event);
++		return true;
++	}
++	if (phase == GTK_PHASE_CAPTURE)
++		return false;
++	if (dispatch_mouse_button_event(env, wrapper, action, event)) {
++		mouse_button_event_handled = true;
++		return true;
++	}
++	return false;
++}
++
+ // TODO: find a way to reconcile this with libandroid/input.c?
+ static gboolean on_pointer_event(GtkEventControllerLegacy *event_controller, GdkEvent *event, gpointer user_data)
+ {
+@@ -231,7 +511,42 @@ static gboolean on_pointer_event(GtkEventControllerLegacy *event_controller, Gdk
+ 	}
+ 
+ 	int action;
++	int source = SOURCE_TOUCHSCREEN;
+ 	GdkEventType event_type = gdk_event_get_event_type(event);
++	bool mouse = is_mouse_event(event);
++	GtkWidget *event_widget = gtk_event_controller_get_widget(GTK_EVENT_CONTROLLER(event_controller));
++	GtkPropagationPhase event_phase = gtk_event_controller_get_propagation_phase(GTK_EVENT_CONTROLLER(event_controller));
++	if (mouse) {
++		JNIEnv *env = get_jni_env();
++		update_mouse_state(event);
++		atl_pointer_capture_sync();
++		if (atl_pointer_capture_active())
++			return atl_mouse_handle_captured_event(event);
++		source = SOURCE_MOUSE;
++		switch (event_type) {
++			case GDK_BUTTON_PRESS:
++				if (!mouse_action_button)
++					return false;
++				if (mouse_button_state_before) // another button is already held: no new stream
++					return mouse_button_event_once(env, WRAPPER_WIDGET(event_widget), event_phase, ACTION_BUTTON_PRESS, event);
++				action = ACTION_DOWN;
++				break;
++			case GDK_BUTTON_RELEASE:
++				if (!mouse_action_button)
++					return false;
++				/* Android reports the button release before the UP that ends the stream */
++				mouse_button_event_once(env, WRAPPER_WIDGET(event_widget), event_phase, ACTION_BUTTON_RELEASE, event);
++				if (mouse_button_state)
++					return true;
++				action = ACTION_UP;
++				break;
++			default:
++				if (!mouse_button_state)
++					return false;
++				action = ACTION_MOVE;
++		}
++		goto dispatch;
++	}
+ 	switch (event_type) {
+ 		case GDK_BUTTON_PRESS:
+ 		case GDK_TOUCH_BEGIN:
+@@ -251,6 +566,7 @@ static gboolean on_pointer_event(GtkEventControllerLegacy *event_controller, Gdk
+ 			return false;
+ 	}
+ 
++dispatch:;
+ 	GtkWidget *widget = gtk_event_controller_get_widget(GTK_EVENT_CONTROLLER(event_controller));
+ 	WrapperWidget *wrapper = WRAPPER_WIDGET(widget);
+ 	GtkPropagationPhase phase = gtk_event_controller_get_propagation_phase(GTK_EVENT_CONTROLLER(event_controller));
+@@ -266,6 +582,8 @@ static gboolean on_pointer_event(GtkEventControllerLegacy *event_controller, Gdk
+ 	gdk_event_get_position(event, &raw_x, &raw_y);
+ 	x = raw_x, y = raw_y;
+ 	transform_coords_to_widget_relative(widget, &x, &y);
++	if (mouse)
++		clamp_to_widget_bounds(widget, wrapper, &x, &y);
+ 
+ 	if (!pointers[id].id) {
+ 		/* if this is a new sequence, add a slot for it */
+@@ -284,7 +602,24 @@ static gboolean on_pointer_event(GtkEventControllerLegacy *event_controller, Gdk
+ 		action = ACTION_CANCEL;
+ 	}
+ 
+-	gboolean ret = call_ontouch_callback(wrapper, action, pointers, pointer_indices, phase, timestamp, event);
++	gboolean ret = call_ontouch_callback(wrapper, action, source, mouse ? mouse_button_state : 0, pointers, pointer_indices, phase, timestamp, event);
++	if (mouse && action == ACTION_MOVE && phase != GTK_PHASE_CAPTURE)
++		atl_pointer_capture_follow_app(wrapper);
++	if (mouse && action == ACTION_DOWN && phase != GTK_PHASE_CAPTURE && !mouse_button_event_handled) {
++		JNIEnv *env = get_jni_env();
++		bool press_handled = dispatch_mouse_button_event(env, wrapper, ACTION_BUTTON_PRESS, event);
++		if (ret || press_handled) {
++			mouse_button_event_handled = true;
++			set_mouse_target(wrapper);
++			ret = true;
++		}
++	}
++	if (mouse && (action == ACTION_DOWN || action == ACTION_UP) && phase != GTK_PHASE_CAPTURE) {
++		atl_pointer_capture_follow_app(wrapper);
++		atl_pointer_capture_schedule_sync();
++	}
++	if (mouse && action == ACTION_UP && (ret || phase != GTK_PHASE_CAPTURE))
++		set_mouse_target(NULL);
+ 	if (event_type == GDK_BUTTON_RELEASE || event_type == GDK_TOUCH_END) {
+ 		remove_pointer_fast(pointer_indices, &pointers[id]);
+ 	}
+@@ -304,8 +639,12 @@ static gboolean on_event(GtkEventControllerLegacy *event_controller, GdkEvent *e
+ 		case GDK_BUTTON_RELEASE:
+ 		case GDK_TOUCH_END:
+ 		case GDK_MOTION_NOTIFY:
+-		case GDK_TOUCH_UPDATE:
+-			return on_pointer_event(event_controller, event, user_data);
++		case GDK_TOUCH_UPDATE: {
++			JNIEnv *env = atl_push_local_frame();
++			gboolean ret = on_pointer_event(event_controller, event, user_data);
++			atl_pop_local_frame(env);
++			return ret;
++		}
+ 		default: // not a touch or mouse event, nothing to do here
+ 			return false;
+ 	}
+@@ -320,7 +659,7 @@ static void on_click(GtkGestureClick *gesture, int n_press, double x, double y,
+ 	jboolean handled = (*env)->CallBooleanMethod(env, wrapper->jobj, handle_cache.view.performClick);
+ 
+ 	if ((*env)->ExceptionCheck(env))
+-		(*env)->ExceptionDescribe(env);
++		atl_report_exception(env);
+ 
+ 	if (handled) {
+ 		gtk_gesture_set_state(GTK_GESTURE(gesture), GTK_EVENT_SEQUENCE_CLAIMED);
+@@ -332,8 +671,6 @@ static void on_click(GtkGestureClick *gesture, int n_press, double x, double y,
+ 	}
+ }
+ 
+-#define MAGIC_SCROLL_FACTOR 32
+-
+ /* Gtk4 for whatever reason doesn't report cursor position for GtkEventControllerScroll, thankfully
+  * it's not too annoying to get it ourselves */
+ gboolean hacky_get_cursor_position(GtkWidget *widget, double *x, double *y)
+@@ -352,7 +689,17 @@ gboolean hacky_get_cursor_position(GtkWidget *widget, double *x, double *y)
+ 	                                       x, y, NULL);
+ }
+ 
++static gboolean scroll_in_frame(GtkEventControllerScroll *controller, gdouble dx, gdouble dy, jobject this);
++
+ static gboolean scroll_cb(GtkEventControllerScroll *controller, gdouble dx, gdouble dy, jobject this)
++{
++	JNIEnv *env = atl_push_local_frame();
++	gboolean ret = scroll_in_frame(controller, dx, dy, this);
++	atl_pop_local_frame(env);
++	return ret;
++}
++
++static gboolean scroll_in_frame(GtkEventControllerScroll *controller, gdouble dx, gdouble dy, jobject this)
+ {
+ 	double x;
+ 	double y;
+@@ -364,59 +711,329 @@ static gboolean scroll_cb(GtkEventControllerScroll *controller, gdouble dx, gdou
+ 	GdkEvent *event = gtk_event_controller_get_current_event(GTK_EVENT_CONTROLLER(controller));
+ 	GtkWidget *widget = gtk_event_controller_get_widget(GTK_EVENT_CONTROLLER(controller));
+ 	WrapperWidget *wrapper = WRAPPER_WIDGET(widget);
+-	hacky_get_cursor_position(widget, &raw_x, &raw_y);
+-	x = raw_x, y = raw_y;
+-	transform_coords_to_widget_relative(widget, &x, &y);
+ 
+ 	if (scroll_unit == GDK_SCROLL_UNIT_SURFACE) {
+ 		dx /= MAGIC_SCROLL_FACTOR;
+ 		dy /= MAGIC_SCROLL_FACTOR;
+ 	}
++
++	atl_pointer_capture_sync();
++	if (atl_pointer_capture_active())
++		return atl_pointer_capture_dispatch_scroll(env, event, dx, dy);
++
++	hacky_get_cursor_position(widget, &raw_x, &raw_y);
++	x = raw_x, y = raw_y;
++	transform_coords_to_widget_relative(widget, &x, &y);
++	clamp_to_widget_bounds(widget, wrapper, &x, &y);
++
+ 	jobject motion_event = (*env)->NewObject(env, handle_cache.motion_event.class,
+ 	                                         handle_cache.motion_event.constructor_scroll,
+-	                                         SOURCE_CLASS_POINTER, ACTION_SCROLL,
++	                                         SOURCE_MOUSE, ACTION_SCROLL,
+ 	                                         gdk_event_get_time(event), x, y, raw_x, raw_y, dx, -dy);
+ 
+ 	gboolean ret = (*env)->CallBooleanMethod(env, this, handle_cache.view.dispatchGenericMotionEvent, motion_event);
+ 	if ((*env)->ExceptionCheck(env))
+-		(*env)->ExceptionDescribe(env);
++		atl_report_exception(env);
++
++	atl_pointer_capture_sync();
++	atl_pointer_capture_schedule_sync();
+ 
+-	// HACK: replay last hover event to work around scrolling issues in composeUI apps
+-	if (wrapper->hover_x && wrapper->hover_y)
++	// HACK: replay last hover event to work around scrolling issues in composeUI apps,
++	// but never while pointer capture is active (replaying absolute hover coordinates snaps the camera).
++	if (!atl_pointer_capture_active() && wrapper->hover_x && wrapper->hover_y)
+ 		call_hover_callback(this, ACTION_HOVER_MOVE, wrapper->hover_x, wrapper->hover_y, wrapper->hover_x, wrapper->hover_y);
+ 
+ 	return ret;
+ }
+ 
++/* Mouse wheel events reach a view as ACTION_SCROLL generic motion events if it handles
++ * them: by overriding onGenericMotionEvent/dispatchGenericMotionEvent or through an
++ * OnGenericMotionListener. */
++static void hover_enter_cb(GtkEventControllerMotion *controller, double x, double y, WrapperWidget *wrapper);
++static void hover_leave_cb(GtkEventControllerMotion *controller, WrapperWidget *wrapper);
++static void hover_motion_cb(GtkEventControllerMotion *controller, double x, double y, WrapperWidget *wrapper);
++
++void atl_view_handle_hover(WrapperWidget *wrapper)
++{
++	if (g_object_get_data(G_OBJECT(wrapper), "atl-hover-controller"))
++		return;
++	GtkEventController *controller = gtk_event_controller_motion_new();
++	g_signal_connect(controller, "enter", G_CALLBACK(hover_enter_cb), wrapper);
++	g_signal_connect(controller, "leave", G_CALLBACK(hover_leave_cb), wrapper);
++	g_signal_connect(controller, "motion", G_CALLBACK(hover_motion_cb), wrapper);
++	gtk_widget_add_controller(GTK_WIDGET(wrapper), controller);
++	g_object_set_data(G_OBJECT(wrapper), "atl-hover-controller", controller);
++}
++
++void atl_view_handle_scroll(WrapperWidget *wrapper)
++{
++	/* hover events also reach generic motion handlers, which is how apps track the mouse */
++	atl_view_handle_hover(wrapper);
++	if (g_object_get_data(G_OBJECT(wrapper), "atl-scroll-controller"))
++		return;
++	GtkEventController *controller = gtk_event_controller_scroll_new(GTK_EVENT_CONTROLLER_SCROLL_BOTH_AXES);
++	g_signal_connect(controller, "scroll", G_CALLBACK(scroll_cb), wrapper->jobj);
++	gtk_widget_add_controller(GTK_WIDGET(wrapper), controller);
++	g_object_set_data(G_OBJECT(wrapper), "atl-scroll-controller", controller);
++}
++
++bool atl_view_overrides_generic_motion(JNIEnv *env, jclass class)
++{
++	return _METHOD(class, "onGenericMotionEvent", "(Landroid/view/MotionEvent;)Z") != handle_cache.view.onGenericMotionEvent ||
++	       _METHOD(class, "dispatchGenericMotionEvent", "(Landroid/view/MotionEvent;)Z") != handle_cache.view.dispatchGenericMotionEvent;
++}
++
++bool atl_view_overrides_pointer_icon(JNIEnv *env, jclass class)
++{
++	return _METHOD(class, "onResolvePointerIcon", "(Landroid/view/MotionEvent;I)Landroid/view/PointerIcon;") != handle_cache.view.onResolvePointerIcon;
++}
++
++/* Cached 32x32 fully transparent premultiplied texture cursor for PointerIcon.TYPE_NULL ("none")
++ * and ATL_HIDE_CURSOR=1. Using a 32x32 premultiplied texture bypasses Wayland's
++ * wp_cursor_shape_device_v1 and stays compatible with DRM hardware cursor planes. */
++GdkCursor *atl_blank_cursor(void)
++{
++	static GdkCursor *blank;
++	if (!blank) {
++		static const guint8 clear_pixels[32 * 32 * 4] = {0};
++		GBytes *bytes = g_bytes_new_static(clear_pixels, sizeof(clear_pixels));
++		GdkTexture *texture = gdk_memory_texture_new(32, 32, GDK_MEMORY_R8G8B8A8_PREMULTIPLIED, bytes, 32 * 4);
++		blank = gdk_cursor_new_from_texture(texture, 0, 0, NULL);
++		g_object_unref(texture);
++		g_bytes_unref(bytes);
++	}
++	return blank;
++}
++
++bool atl_hide_cursor_enabled(void)
++{
++	static int cached = -1;
++	if (cached == -1) {
++		const char *v = getenv("ATL_HIDE_CURSOR");
++		cached = (v && v[0] && strcmp(v, "0") != 0 && strcmp(v, "false") != 0) ? 1 : 0;
++	}
++	return cached != 0;
++}
++
++static GdkCursor *cursor_from_name(const char *name)
++{
++	if (atl_hide_cursor_enabled())
++		return g_object_ref(atl_blank_cursor());
++	if (!name)
++		return NULL;
++	if (!strcmp(name, "none"))
++		return g_object_ref(atl_blank_cursor());
++	return gdk_cursor_new_from_name(name, NULL);
++}
++
++/* Mirrors a view's resolved cursor onto the window's content stack (leaving GtkHeaderBar with
++ * the normal desktop arrow when windowed) so full-screen sibling overlays inside the Android
++ * content area inherit it instead of falling back to the desktop arrow. */
++static WrapperWidget *content_cursor_owner;
++static gulong content_cursor_unmap_id;
++static GdkCursor *content_cursor;
++static bool cursor_captured;
++static bool cursor_window_watch_installed;
++
++static void refresh_content_cursor(bool force)
++{
++	if (!window)
++		return;
++	GtkWidget *content = gtk_window_get_child(window);
++	if (!content)
++		return;
++	bool hide = cursor_captured || atl_hide_cursor_enabled();
++	GdkCursor *effective = hide ? atl_blank_cursor() : content_cursor;
++	/* Never flash NULL before applying a non-NULL cursor; GTK immediately emits
++	 * wp_cursor_shape_device_v1.set_shape(default) when set to NULL. */
++	if (gtk_widget_get_cursor(content) != effective)
++		gtk_widget_set_cursor(content, effective);
++	/* In fullscreen there is no titlebar, so hide the cursor on the toplevel window too. */
++	GdkCursor *win_cursor = (effective && gtk_window_is_fullscreen(window)) ? effective : NULL;
++	if (gtk_widget_get_cursor(GTK_WIDGET(window)) != win_cursor)
++		gtk_widget_set_cursor(GTK_WIDGET(window), win_cursor);
++	if (force && effective && gtk_window_is_fullscreen(window)) {
++		GdkSurface *surface = gtk_native_get_surface(GTK_NATIVE(window));
++		if (surface)
++			gdk_surface_set_cursor(surface, effective);
++	}
++}
++
++static void on_content_cursor_owner_unmap(GtkWidget *widget, gpointer user_data)
++{
++	atl_cursor_reset_window_content();
++}
++
++static void clear_content_cursor_owner(void)
++{
++	if (content_cursor_owner) {
++		if (content_cursor_unmap_id && g_signal_handler_is_connected(content_cursor_owner, content_cursor_unmap_id))
++			g_signal_handler_disconnect(content_cursor_owner, content_cursor_unmap_id);
++		content_cursor_unmap_id = 0;
++		g_object_remove_weak_pointer(G_OBJECT(content_cursor_owner), (gpointer *)&content_cursor_owner);
++		content_cursor_owner = NULL;
++	}
++}
++
++void atl_cursor_reset_window_content(void)
++{
++	clear_content_cursor_owner();
++	g_clear_object(&content_cursor);
++	refresh_content_cursor(false);
++}
++
++void atl_cursor_set_captured(bool captured)
++{
++	cursor_captured = captured;
++	refresh_content_cursor(true);
++}
++
++static void on_window_cursor_state_sync(GObject *object, GParamSpec *pspec, gpointer user_data)
++{
++	if (window && (gtk_window_is_active(window) || atl_hide_cursor_enabled()))
++		refresh_content_cursor(true);
++}
++
++void atl_cursor_init_window(GtkWindow *win)
++{
++	if (!win)
++		return;
++	if (!cursor_window_watch_installed) {
++		g_signal_connect(win, "notify::is-active", G_CALLBACK(on_window_cursor_state_sync), NULL);
++		g_signal_connect(win, "notify::fullscreened", G_CALLBACK(on_window_cursor_state_sync), NULL);
++		cursor_window_watch_installed = true;
++	}
++	if (atl_hide_cursor_enabled()) {
++		GtkWidget *content = gtk_window_get_child(win);
++		if (content)
++			gtk_widget_set_cursor(content, atl_blank_cursor());
++		if (gtk_window_is_fullscreen(win))
++			gtk_widget_set_cursor(GTK_WIDGET(win), atl_blank_cursor());
++	}
++}
++
++static void on_pointer_icon_view_map(GtkWidget *widget, WrapperWidget *wrapper)
++{
++	if (!wrapper->jobj)
++		return;
++	JNIEnv *env = atl_push_local_frame();
++	(*env)->CallVoidMethod(env, wrapper->jobj, handle_cache.view.refreshPointerIcon);
++	if ((*env)->ExceptionCheck(env))
++		atl_report_exception(env);
++	atl_pop_local_frame(env);
++}
++
++void atl_view_handle_pointer_icon(WrapperWidget *wrapper)
++{
++	atl_view_handle_hover(wrapper);
++	if (g_object_get_data(G_OBJECT(wrapper), "atl-pointer-icon-map"))
++		return;
++	gulong id = g_signal_connect(wrapper, "map", G_CALLBACK(on_pointer_icon_view_map), wrapper);
++	g_object_set_data(G_OBJECT(wrapper), "atl-pointer-icon-map", GSIZE_TO_POINTER(id));
++	if (gtk_widget_get_mapped(GTK_WIDGET(wrapper)))
++		on_pointer_icon_view_map(GTK_WIDGET(wrapper), wrapper);
++}
++
++static void atl_view_apply_cursor(WrapperWidget *wrapper, const char *name)
++{
++	GdkCursor *cursor = cursor_from_name(name);
++	gtk_widget_set_cursor(GTK_WIDGET(wrapper), cursor);
++
++	if (window)
++		atl_cursor_init_window(window);
++
++	if (window && gtk_widget_get_root(GTK_WIDGET(wrapper)) == GTK_ROOT(window)) {
++		if (cursor) {
++			if (content_cursor_owner != wrapper) {
++				clear_content_cursor_owner();
++				content_cursor_owner = wrapper;
++				g_object_add_weak_pointer(G_OBJECT(content_cursor_owner), (gpointer *)&content_cursor_owner);
++				content_cursor_unmap_id = g_signal_connect(wrapper, "unmap", G_CALLBACK(on_content_cursor_owner_unmap), NULL);
++			}
++			g_set_object(&content_cursor, cursor);
++			refresh_content_cursor(true);
++		} else if (content_cursor_owner == wrapper) {
++			atl_cursor_reset_window_content();
++		}
++	}
++	g_clear_object(&cursor);
++}
++
++JNIEXPORT void JNICALL Java_android_view_View_native_1setCursor(JNIEnv *env, jobject this, jlong widget_ptr, jstring cursor_name)
++{
++	if (!widget_ptr)
++		return;
++	GtkWidget *parent = gtk_widget_get_parent(GTK_WIDGET(_PTR(widget_ptr)));
++	if (!parent || !WRAPPER_IS_WIDGET(parent))
++		return;
++	const char *name = cursor_name ? (*env)->GetStringUTFChars(env, cursor_name, NULL) : NULL;
++	atl_view_apply_cursor(WRAPPER_WIDGET(parent), name);
++	if (name) {
++		(*env)->ReleaseStringUTFChars(env, cursor_name, name);
++		/* Ensure cursor is re-applied onto the window content area once this view maps */
++		if (!g_object_get_data(G_OBJECT(parent), "atl-pointer-icon-map")) {
++			gulong id = g_signal_connect(parent, "map", G_CALLBACK(on_pointer_icon_view_map), parent);
++			g_object_set_data(G_OBJECT(parent), "atl-pointer-icon-map", GSIZE_TO_POINTER(id));
++		}
++	}
++}
++
++JNIEXPORT void JNICALL Java_android_view_View_native_1handleScroll(JNIEnv *env, jobject this, jlong widget_ptr)
++{
++	GtkWidget *parent = gtk_widget_get_parent(GTK_WIDGET(_PTR(widget_ptr)));
++	if (parent && WRAPPER_IS_WIDGET(parent))
++		atl_view_handle_scroll(WRAPPER_WIDGET(parent));
++}
++
+ static void hover_enter_cb(GtkEventControllerMotion *controller, double x, double y, WrapperWidget *wrapper)
+ {
++	if (atl_pointer_capture_active())
++		return;
++	JNIEnv *env = atl_push_local_frame();
+ 	double raw_x;
+ 	double raw_y;
+ 	GdkEvent *event = gtk_event_controller_get_current_event(GTK_EVENT_CONTROLLER(controller));
+-	gdk_event_get_position(event, &raw_x, &raw_y);
++	if (!event || !gdk_event_get_position(event, &raw_x, &raw_y))
++		raw_x = x, raw_y = y;
++	clamp_to_widget_bounds(GTK_WIDGET(wrapper), wrapper, &x, &y);
+ 	wrapper->hover_exit_pending = FALSE;
+ 	wrapper->hover_x = x;
+ 	wrapper->hover_y = y;
+ 	call_hover_callback(wrapper->jobj, ACTION_HOVER_ENTER, x, y, raw_x, raw_y);
++	atl_pointer_capture_follow_app(wrapper);
++	atl_pop_local_frame(env);
+ }
+ 
+ static void hover_leave_cb(GtkEventControllerMotion *controller, WrapperWidget *wrapper)
+ {
+-	if (pointer_indices->len) // composeUI apps don't like ACTION_HOVER_EXIT events while a pointer is down
++	if (atl_pointer_capture_active())
++		return;
++	JNIEnv *env = atl_push_local_frame();
++	if (pointer_indices && pointer_indices->len) // composeUI apps don't like ACTION_HOVER_EXIT events while a pointer is down
+ 		wrapper->hover_exit_pending = TRUE;
+ 	else
+ 		call_hover_callback(wrapper->jobj, ACTION_HOVER_EXIT, 0, 0, 0, 0);
++	atl_pop_local_frame(env);
+ }
+ 
+ static void hover_motion_cb(GtkEventControllerMotion *controller, double x, double y, WrapperWidget *wrapper)
+ {
++	if (atl_pointer_capture_active())
++		return;
+ 	double raw_x;
+ 	double raw_y;
+ 	GdkEvent *event = gtk_event_controller_get_current_event(GTK_EVENT_CONTROLLER(controller));
+-	gdk_event_get_position(event, &raw_x, &raw_y);
++	if (!event || !gdk_event_get_position(event, &raw_x, &raw_y))
++		raw_x = x, raw_y = y;
++	clamp_to_widget_bounds(GTK_WIDGET(wrapper), wrapper, &x, &y);
+ 	wrapper->hover_x = x;
+ 	wrapper->hover_y = y;
++	if (mouse_button_state) // a held button turns motion into ACTION_MOVE
++		return;
++	JNIEnv *env = atl_push_local_frame();
+ 	call_hover_callback(wrapper->jobj, ACTION_HOVER_MOVE, x, y, raw_x, raw_y);
++	atl_pointer_capture_follow_app(wrapper);
++	atl_pop_local_frame(env);
+ }
+ 
+ void _setOnTouchListener(JNIEnv *env, jobject this, GtkWidget *widget)
+@@ -638,21 +1255,12 @@ JNIEXPORT jlong JNICALL Java_android_view_View_native_1constructor(JNIEnv *env,
+ 	gtk_widget_set_name(widget, name);
+ 	(*env)->ReleaseStringUTFChars(env, nameObj, name);
+ 
+-	if (_METHOD(class, "onGenericMotionEvent", "(Landroid/view/MotionEvent;)Z") != handle_cache.view.onGenericMotionEvent
+-	    || _METHOD(class, "dispatchGenericMotionEvent", "(Landroid/view/MotionEvent;)Z") != handle_cache.view.dispatchGenericMotionEvent) {
+-		GtkEventController *controller = gtk_event_controller_scroll_new(GTK_EVENT_CONTROLLER_SCROLL_VERTICAL);
+-
+-		g_signal_connect(controller, "scroll", G_CALLBACK(scroll_cb), wrapper->jobj);
+-		gtk_widget_add_controller(GTK_WIDGET(wrapper), controller);
+-	}
+-	if (_METHOD(class, "dispatchHoverEvent", "(Landroid/view/MotionEvent;)Z") != handle_cache.view.dispatchHoverEvent) {
+-		GtkEventController *controller = gtk_event_controller_motion_new();
+-
+-		g_signal_connect(controller, "enter", G_CALLBACK(hover_enter_cb), wrapper);
+-		g_signal_connect(controller, "leave", G_CALLBACK(hover_leave_cb), wrapper);
+-		g_signal_connect(controller, "motion", G_CALLBACK(hover_motion_cb), wrapper);
+-		gtk_widget_add_controller(GTK_WIDGET(wrapper), controller);
+-	}
++	if (atl_view_overrides_generic_motion(env, class))
++		atl_view_handle_scroll(wrapper);
++	if (_METHOD(class, "dispatchHoverEvent", "(Landroid/view/MotionEvent;)Z") != handle_cache.view.dispatchHoverEvent)
++		atl_view_handle_hover(wrapper);
++	if (atl_view_overrides_pointer_icon(env, class))
++		atl_view_handle_pointer_icon(wrapper);
+ 
+ 	return _INTPTR(widget);
+ }
+@@ -664,9 +1272,17 @@ JNIEXPORT void JNICALL Java_android_view_View_nativeInvalidate(JNIEnv *env, jcla
+ 	wrapper_widget_queue_draw(WRAPPER_WIDGET(gtk_widget_get_parent(widget)));
+ }
+ 
++static gboolean unref_on_main_thread(gpointer object)
++{
++	g_object_unref(object);
++	return G_SOURCE_REMOVE;
++}
++
+ JNIEXPORT void JNICALL Java_android_view_View_native_1destructor(JNIEnv *env, jobject this, jlong widget_ptr)
+ {
+-	g_object_unref(gtk_widget_get_parent(_PTR(widget_ptr)));
++	/* finalizers run on ART's FinalizerDaemon thread, but GTK (and WebKit, which aborts
++	 * outright) may only be used from the main thread */
++	g_main_context_invoke(NULL, unref_on_main_thread, gtk_widget_get_parent(_PTR(widget_ptr)));
+ }
+ 
+ #define MEASURE_SPEC_UNSPECIFIED (0 << 30)
+@@ -837,7 +1453,7 @@ static void on_long_click(GtkGestureLongPress *gesture, double x, double y, gpoi
+ 	bool ret = (*env)->CallBooleanMethod(env, wrapper->jobj, handle_cache.view.performLongClick, x, y);
+ 
+ 	if ((*env)->ExceptionCheck(env))
+-		(*env)->ExceptionDescribe(env);
++		atl_report_exception(env);
+ 
+ 	if (ret)
+ 		gtk_gesture_set_state(GTK_GESTURE(gesture), GTK_EVENT_SEQUENCE_CLAIMED);
+@@ -896,6 +1512,9 @@ JNIEXPORT void JNICALL Java_android_view_View_nativeSetFullscreen(JNIEnv *env, j
+ {
+ 	GtkWidget *widget = GTK_WIDGET(_PTR(widget_ptr));
+ 	GtkWindow *window = GTK_WINDOW(gtk_widget_get_native(widget));
++	/* a launcher that sets the window mode itself (and F11) keeps it when the app asks for immersive mode */
++	if (getenv("ATL_IGNORE_APP_FULLSCREEN"))
++		return;
+ 	if (fullscreen) {
+ 		if (gtk_window_is_maximized(window)) {
+ 			gtk_window_fullscreen(window);
+@@ -1024,9 +1643,9 @@ extern GtkWindow *window;
+ 
+ JNIEXPORT void JNICALL Java_android_view_View_getWindowVisibleDisplayFrame(JNIEnv *env, jobject this, jobject rect)
+ {
+-	int width;
+-	int height;
+-	gtk_window_get_default_size(window, &width, &height);
++	/* the current size; the default size doesn't follow maximizing */
++	int width = gtk_widget_get_width(GTK_WIDGET(window));
++	int height = gtk_widget_get_height(GTK_WIDGET(window));
+ 	_SET_INT_FIELD(rect, "left", 0);
+ 	_SET_INT_FIELD(rect, "top", 0);
+ 	_SET_INT_FIELD(rect, "right", width);
+diff --git a/src/api-impl-jni/widgets/android_view_SurfaceView.c b/src/api-impl-jni/widgets/android_view_SurfaceView.c
+index ec3d7f56..9b25f28d 100644
+--- a/src/api-impl-jni/widgets/android_view_SurfaceView.c
++++ b/src/api-impl-jni/widgets/android_view_SurfaceView.c
+@@ -36,22 +36,29 @@ static void surface_view_widget_size_allocate(GtkWidget *widget, int width, int
+ static void surface_view_widget_snapshot(GtkWidget *widget, GdkSnapshot *snapshot)
+ {
+ 	SurfaceViewWidget *surface_view_widget = SURFACE_VIEW_WIDGET(widget);
++	int width = gtk_widget_get_width(widget);
++	int height = gtk_widget_get_height(widget);
+ #if (GTK_MAJOR_VERSION >= 4 && GTK_MINOR_VERSION >= 22)
+ 	if (getenv("ATL_DIRECT_EGL")) {
+-		graphene_rect_t bounds = GRAPHENE_RECT_INIT(0, 0, gtk_widget_get_width(widget), gtk_widget_get_height(widget));
++		if (width <= 0 || height <= 0)
++			return;
++		graphene_rect_t bounds = GRAPHENE_RECT_INIT(0, 0, width, height);
+ 		/* the exact color doesn't really matter with GSK_PORTER_DUFF_CLEAR */
+ 		GskRenderNode *hole = gsk_color_node_new(&(GdkRGBA){0, 0, 0, 0}, &bounds);
+ 		GskRenderNode *mask = gsk_color_node_new(&(GdkRGBA){1, 1, 1, 1}, &bounds);
+ 		GskRenderNode *holepunch = gsk_composite_node_new(hole, mask, GSK_PORTER_DUFF_CLEAR);
+ 		gtk_snapshot_append_node(snapshot, holepunch);
++		gsk_render_node_unref(holepunch);
++		gsk_render_node_unref(mask);
++		gsk_render_node_unref(hole);
+ 		return;
+ 	}
+ #endif
+ 	if (surface_view_widget->texture) {
+-		graphene_rect_t bounds = GRAPHENE_RECT_INIT(0, 0, gtk_widget_get_width(widget), gtk_widget_get_height(widget));
++		graphene_rect_t bounds = GRAPHENE_RECT_INIT(0, 0, width, height);
+ 		if (surface_view_widget->needs_flip) {
+ 			gtk_snapshot_save(snapshot);
+-			gtk_snapshot_translate(snapshot, &GRAPHENE_POINT_INIT(0, gtk_widget_get_height(widget)));
++			gtk_snapshot_translate(snapshot, &GRAPHENE_POINT_INIT(0, height));
+ 			gtk_snapshot_scale(snapshot, 1, -1);
+ 		}
+ 		gtk_snapshot_append_texture(snapshot, surface_view_widget->texture, &bounds);
+@@ -112,32 +119,49 @@ void surface_view_widget_set_texture(SurfaceViewWidget *surface_view_widget, Gdk
+ 
+ // ---
+ 
++void atl_sync_window_size(void);
++void atl_view_handle_scroll(WrapperWidget *wrapper);
++void atl_view_handle_pointer_icon(WrapperWidget *wrapper);
++bool atl_view_overrides_generic_motion(JNIEnv *env, jclass class);
++bool atl_view_overrides_pointer_icon(JNIEnv *env, jclass class);
++
+ struct jni_callback_data {
+ 	JavaVM *jvm;
+ 	jobject this;
+ 	jclass this_class;
+ 	gint resize_width;
+ 	gint resize_height;
++	guint resize_idle_id;
+ };
+ 
+ static gboolean on_resize_delayed(struct jni_callback_data *d)
+ {
++	d->resize_idle_id = 0;
++
+ 	JNIEnv *env;
+ 	(*d->jvm)->GetEnv(d->jvm, (void **)&env, JNI_VERSION_1_6);
+ 
++	atl_sync_window_size();
++
+ 	// TODO: are there cases where returning RGBA_8888 is a bad idea?
+ 	// NOTE: we want to call the private method of android.view.SurfaceView, not the related method with this name in the API
+ 	(*env)->CallVoidMethod(env, d->this, handle_cache.surface_view.surfaceChanged, 1 /*RGBA_8888*/, d->resize_width, d->resize_height);
++	if ((*env)->ExceptionCheck(env))
++		atl_report_exception(env);
+ 
+ 	return G_SOURCE_REMOVE;
+ }
+ 
+ static void on_resize(GtkWidget *self, gint width, gint height, struct jni_callback_data *d)
+ {
++	if (width <= 0 || height <= 0)
++		return;
+ 	d->resize_width = width;
+ 	d->resize_height = height;
+ 
+-	g_idle_add_full(G_PRIORITY_HIGH_IDLE + 20, G_SOURCE_FUNC(on_resize_delayed), d, NULL);
++	/* Coalesce multiple allocations within the same layout/fullscreen transition */
++	if (!d->resize_idle_id)
++		d->resize_idle_id = g_idle_add_full(G_PRIORITY_HIGH_IDLE + 20, G_SOURCE_FUNC(on_resize_delayed), d, NULL);
+ }
+ 
+ static gboolean on_realize_delayed(struct jni_callback_data *d)
+@@ -147,6 +171,8 @@ static gboolean on_realize_delayed(struct jni_callback_data *d)
+ 
+ 	// NOTE: we want to call the private method of android.view.SurfaceView, not the related method with this name in the API
+ 	(*env)->CallVoidMethod(env, d->this, handle_cache.surface_view.surfaceCreated);
++	if ((*env)->ExceptionCheck(env))
++		atl_report_exception(env);
+ 
+ 	return G_SOURCE_REMOVE;
+ }
+@@ -162,8 +188,17 @@ JNIEXPORT jlong JNICALL Java_android_view_SurfaceView_native_1constructor(JNIEnv
+ 	GtkWidget *dummy = surface_view_widget_new();
+ 	gtk_widget_set_name(dummy, "dummy widget for SurfaceView");
+ 	GtkWidget *graphics_offload = gtk_graphics_offload_new(dummy);
++	/* Direct EGL/Vulkan manages its own Wayland subsurface; leaving GtkGraphicsOffload
++	 * enabled creates a second opaque GTK subsurface that competes during fullscreen/resize. */
++	if (getenv("ATL_DIRECT_EGL"))
++		gtk_graphics_offload_set_enabled(GTK_GRAPHICS_OFFLOAD(graphics_offload), GTK_GRAPHICS_OFFLOAD_DISABLED);
+ 	wrapper_widget_set_child(WRAPPER_WIDGET(wrapper), graphics_offload);
+ 	wrapper_widget_set_jobject(WRAPPER_WIDGET(wrapper), env, this);
++	jclass class = _CLASS(this);
++	if (atl_view_overrides_generic_motion(env, class))
++		atl_view_handle_scroll(WRAPPER_WIDGET(wrapper));
++	if (atl_view_overrides_pointer_icon(env, class))
++		atl_view_handle_pointer_icon(WRAPPER_WIDGET(wrapper));
+ 	// TODO: is this correct for all usecases? how do we know when it's not?
+ 	gtk_widget_set_hexpand(wrapper, true);
+ 	gtk_widget_set_vexpand(wrapper, true);
+@@ -171,7 +206,7 @@ JNIEXPORT jlong JNICALL Java_android_view_SurfaceView_native_1constructor(JNIEnv
+ 	JavaVM *jvm;
+ 	(*env)->GetJavaVM(env, &jvm);
+ 
+-	struct jni_callback_data *callback_data = malloc(sizeof(struct jni_callback_data));
++	struct jni_callback_data *callback_data = calloc(1, sizeof(struct jni_callback_data));
+ 	callback_data->jvm = jvm;
+ 	callback_data->this = _REF(this);
+ 	callback_data->this_class = _REF((*env)->FindClass(env, "android/view/SurfaceView"));

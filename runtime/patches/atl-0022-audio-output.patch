@@ -1,0 +1,510 @@
+diff --git a/src/api-impl-jni/audio/android_media_AudioManager.c b/src/api-impl-jni/audio/android_media_AudioManager.c
+deleted file mode 100644
+index d0e27de7..00000000
+--- a/src/api-impl-jni/audio/android_media_AudioManager.c
++++ /dev/null
+@@ -1,42 +0,0 @@
+-#include <alsa/asoundlib.h>
+-#include <gio/gio.h>
+-#include <stdio.h>
+-
+-#include "../generated_headers/android_media_AudioManager.h"
+-
+-static void set_stream_volume(GTask *task, gpointer source_object, gpointer task_data, GCancellable *cancellable)
+-{
+-	snd_mixer_t *handle;
+-	snd_mixer_selem_id_t *sid;
+-	long minv, maxv;
+-	int volume = GPOINTER_TO_INT(task_data);
+-
+-	snd_mixer_open(&handle, 0);
+-	snd_mixer_attach(handle, "default");
+-	snd_mixer_selem_register(handle, NULL, NULL);
+-	snd_mixer_load(handle);
+-
+-	snd_mixer_selem_id_malloc(&sid);
+-	snd_mixer_selem_id_set_index(sid, 0);
+-	snd_mixer_selem_id_set_name(sid, "Master");
+-
+-	snd_mixer_elem_t *elem = snd_mixer_find_selem(handle, sid);
+-	if (!elem) {
+-		fprintf(stderr, "AudioManager: Unable to find alsamixer Master element\n");
+-		return;
+-	}
+-
+-	snd_mixer_selem_get_playback_volume_range(elem, &minv, &maxv);
+-	snd_mixer_selem_set_playback_volume_all(elem, volume * (maxv - minv) / 100 + minv);
+-
+-	snd_mixer_close(handle);
+-	snd_mixer_selem_id_free(sid);
+-}
+-
+-JNIEXPORT void JNICALL Java_android_media_AudioManager_nativeSetStreamVolume(JNIEnv *env, jobject clazz, jint volume)
+-{
+-	GTask *task = g_task_new(NULL, NULL, NULL, NULL);
+-	g_task_set_task_data(task, GINT_TO_POINTER(volume), NULL);
+-	g_task_run_in_thread(task, set_stream_volume);
+-	g_object_unref(task);
+-}
+diff --git a/src/api-impl-jni/audio/android_media_AudioRecord.c b/src/api-impl-jni/audio/android_media_AudioRecord.c
+index febf9f32..b20867a9 100644
+--- a/src/api-impl-jni/audio/android_media_AudioRecord.c
++++ b/src/api-impl-jni/audio/android_media_AudioRecord.c
+@@ -22,7 +22,7 @@ JNIEXPORT jlong JNICALL Java_android_media_AudioRecord_native_1constructor(JNIEn
+ 		printf("ERROR: Can't open \"%s\" PCM device. %s\n", PCM_DEVICE, snd_strerror(ret));
+ 
+ 	snd_pcm_hw_params_alloca(&params);
+-	helper_hw_params_init(pcm_handle, params, rate, channel_config, SND_PCM_FORMAT_S16_LE, &channels);
++	helper_hw_params_init(pcm_handle, params, rate, channel_config, SND_PCM_FORMAT_S16_LE, true, &channels);
+ 
+ 	snd_pcm_uframes_t buffer_size_as_uframes_t = buffer_size / channels / 2; // 2 means PCM16
+ 	snd_pcm_hw_params_set_buffer_size_near(pcm_handle, params, &buffer_size_as_uframes_t);
+@@ -67,7 +67,7 @@ JNIEXPORT jint JNICALL Java_android_media_AudioRecord_getMinBufferSize(JNIEnv *e
+ 		printf("Error calling snd_pcm_open: %s\n", snd_strerror(ret));
+ 
+ 	snd_pcm_hw_params_alloca(&params);
+-	helper_hw_params_init(pcm_handle, params, sampleRateInHz, channelConfig, SND_PCM_FORMAT_S16_LE, &num_channels); // FIXME: a switch?
++	helper_hw_params_init(pcm_handle, params, sampleRateInHz, channelConfig, SND_PCM_FORMAT_S16_LE, true, &num_channels);
+ 
+ 	ret = snd_pcm_hw_params(pcm_handle, params);
+ 	if (ret < 0)
+diff --git a/src/api-impl-jni/audio/android_media_AudioTrack.c b/src/api-impl-jni/audio/android_media_AudioTrack.c
+index 18becfca..33e7e229 100644
+--- a/src/api-impl-jni/audio/android_media_AudioTrack.c
++++ b/src/api-impl-jni/audio/android_media_AudioTrack.c
+@@ -1,6 +1,7 @@
+ #include <gtk/gtk.h>
+ 
+ #include <alsa/asoundlib.h>
++#include <math.h>
+ #include <stdint.h>
+ #include <stdio.h>
+ 
+@@ -29,7 +30,7 @@ JNIEXPORT void JNICALL Java_android_media_AudioTrack_native_1constructor(JNIEnv
+ 		printf("ERROR: Can't open \"%s\" PCM device. %s\n", PCM_DEVICE, snd_strerror(ret));
+ 
+ 	snd_pcm_hw_params_alloca(&params);
+-	helper_hw_params_init(pcm_handle, params, rate, channel_config, SND_PCM_FORMAT_S16_LE, &channels);
++	helper_hw_params_init(pcm_handle, params, rate, channel_config, SND_PCM_FORMAT_S16_LE, false, &channels);
+ 
+ 	/*--↓*/
+ 	snd_pcm_uframes_t buffer_size_as_uframes_t = buffer_size / channels / 2; // 2 means PCM16
+@@ -80,6 +81,11 @@ JNIEXPORT void JNICALL Java_android_media_AudioTrack_native_1constructor(JNIEnv
+ 		printf("(mono)\n");
+ 	else if (channels_out == 2)
+ 		printf("(stereo)\n");
++	else
++		printf("(%i channels)\n", channels_out);
++
++	if (channels_out != channels)
++		printf("ERROR: asked for %u channels, got %u\n", channels, channels_out);
+ 
+ 	unsigned int tmp;
+ 	snd_pcm_hw_params_get_rate(params, &tmp, 0);
+@@ -89,7 +95,9 @@ JNIEXPORT void JNICALL Java_android_media_AudioTrack_native_1constructor(JNIEnv
+ 
+ 	_SET_LONG_FIELD(this, "pcm_handle", _INTPTR(pcm_handle));
+ 	_SET_LONG_FIELD(this, "params", _INTPTR(params));
+-	_SET_INT_FIELD(this, "channels", channels_out);
++	/* the app writes its own channel layout; the device must accept it, so use
++	 * the requested count for the frame arithmetic in AudioTrack.java */
++	_SET_INT_FIELD(this, "channels", channels);
+ 	_SET_INT_FIELD(this, "period_time", period_time);
+ }
+ 
+@@ -106,7 +114,7 @@ JNIEXPORT jint JNICALL Java_android_media_AudioTrack_getMinBufferSize(JNIEnv *en
+ 		printf("Error calling snd_pcm_open: %s\n", snd_strerror(ret));
+ 
+ 	snd_pcm_hw_params_alloca(&params);
+-	helper_hw_params_init(pcm_handle, params, sampleRateInHz, channelConfig, SND_PCM_FORMAT_S16_LE, &num_channels); // FIXME: a switch?
++	helper_hw_params_init(pcm_handle, params, sampleRateInHz, channelConfig, SND_PCM_FORMAT_S16_LE, false, &num_channels);
+ 
+ 	ret = snd_pcm_hw_params(pcm_handle, params);
+ 	if (ret < 0)
+@@ -121,7 +129,7 @@ JNIEXPORT jint JNICALL Java_android_media_AudioTrack_getMinBufferSize(JNIEnv *en
+ 
+ 	_SET_STATIC_INT_FIELD(this_class, "frames", frames);
+ 	if ((*env)->ExceptionCheck(env))
+-		(*env)->ExceptionDescribe(env);
++		atl_report_exception(env);
+ 
+ 	printf("\n\nJava_android_media_AudioTrack_getMinBufferSize is returning: %ld\n\n\n", frames * num_channels * 2);
+ 	return frames * num_channels * 2; // FIXME: 2 bytes = 16 bits (s16)
+@@ -156,7 +164,7 @@ void periodic_update_callback(snd_async_handler_t *pcm_callback)
+ 		(*env)->CallVoidMethod(env, d->listener, handle_cache.audio_track_periodic_listener.onPeriodicNotification, d->this);
+ 
+ 	if ((*env)->ExceptionCheck(env))
+-		(*env)->ExceptionDescribe(env);
++		atl_report_exception(env);
+ 
+ 	if (attach_ret == JNI_OK) // if we (succesfully) attached a thread, we should probably detach it now
+ 		(*d->jvm)->DetachCurrentThread(d->jvm);
+@@ -196,32 +204,71 @@ JNIEXPORT void JNICALL Java_android_media_AudioTrack_native_1play(JNIEnv *env, j
+ 	/*--↑*/
+ }
+ 
+-static int write_frames(snd_pcm_t *pcm_handle, const void *buffer, int frames_to_write, float volume)
++/* Write exactly `frames` frames, recovering from underruns. The caller's buffer is never
++ * modified: FMOD reuses it for the next buffer, so scaling it in place would compound the
++ * gain and run past the end of a mono buffer. */
++static int write_all(snd_pcm_t *pcm_handle, const int16_t *buffer, int frames, int channels)
+ {
+-	if (volume != 1.f) {
+-		for (int i = 0; i < frames_to_write * 2; i++)
+-			((jshort *)(buffer))[i] *= volume;
+-	}
+-	snd_pcm_sframes_t frames_written = snd_pcm_writei(pcm_handle, buffer, frames_to_write);
+-	if (frames_written == -EPIPE) {
+-		printf("XRUN.\n");
+-		snd_pcm_recover(pcm_handle, frames_written, 0);
+-		frames_written = snd_pcm_writei(pcm_handle, buffer, frames_to_write);
+-		snd_pcm_start(pcm_handle);
++	int done = 0;
++	while (done < frames) {
++		snd_pcm_sframes_t written = snd_pcm_writei(pcm_handle, buffer + (size_t)done * channels, frames - done);
++		if (written == -EPIPE || written == -ESTRPIPE) {
++			printf("XRUN.\n");
++			if (snd_pcm_recover(pcm_handle, (int)written, 1) < 0)
++				return done;
++			snd_pcm_start(pcm_handle);
++			continue;
++		}
++		if (written < 0) {
++			printf("ERROR. Can't write to PCM device. %s\n", snd_strerror((int)written));
++			return done;
++		}
++		if (written == 0)
++			return done;
++		done += written;
+ 	}
+-	if (frames_written < 0) {
+-		printf("ERROR. Can't write to PCM device. %s\n", snd_strerror(frames_written));
+-		frames_written = 0;
++	return done;
++}
++
++static int write_frames(snd_pcm_t *pcm_handle, const void *buffer, int frames_to_write, int channels, float volume)
++{
++	const int16_t *source = buffer;
++
++	if (volume == 1.0f)
++		return write_all(pcm_handle, source, frames_to_write, channels);
++
++	int16_t scaled[2048];
++	int max_frames = (int)(sizeof(scaled) / sizeof(scaled[0])) / channels;
++	int written_total = 0;
++	int remaining = frames_to_write;
++	while (remaining > 0) {
++		int chunk = remaining < max_frames ? remaining : max_frames;
++		int samples = chunk * channels;
++		for (int i = 0; i < samples; i++) {
++			float value = source[i] * volume;
++			if (value > 32767.0f)
++				value = 32767.0f;
++			else if (value < -32768.0f)
++				value = -32768.0f;
++			scaled[i] = (int16_t)lrintf(value);
++		}
++		int written = write_all(pcm_handle, scaled, chunk, channels);
++		written_total += written;
++		if (written < chunk)
++			break;
++		source += samples;
++		remaining -= chunk;
+ 	}
+-	return frames_written;
++	return written_total;
+ }
+ 
+ JNIEXPORT jint JNICALL Java_android_media_AudioTrack_native_1write___3BIIF(JNIEnv *env, jobject this, jbyteArray audio_data, jint offset_in_bytes, jint frames_to_write, jfloat volume)
+ {
+ 	snd_pcm_t *pcm_handle = _PTR(_GET_LONG_FIELD(this, "pcm_handle"));
++	jint channels = _GET_INT_FIELD(this, "channels");
+ 
+ 	jbyte *buffer = _GET_BYTE_ARRAY_ELEMENTS(audio_data);
+-	snd_pcm_sframes_t frames_written = write_frames(pcm_handle, buffer + offset_in_bytes, frames_to_write, volume);
++	int frames_written = write_frames(pcm_handle, buffer + offset_in_bytes, frames_to_write, channels, volume);
+ 	_RELEASE_BYTE_ARRAY_ELEMENTS(audio_data, buffer);
+ 
+ 	return frames_written;
+@@ -230,9 +277,10 @@ JNIEXPORT jint JNICALL Java_android_media_AudioTrack_native_1write___3BIIF(JNIEn
+ JNIEXPORT jint JNICALL Java_android_media_AudioTrack_native_1write___3SIIF(JNIEnv *env, jobject this, jshortArray audio_data, jint offset_in_shorts, jint frames_to_write, jfloat volume)
+ {
+ 	snd_pcm_t *pcm_handle = _PTR(_GET_LONG_FIELD(this, "pcm_handle"));
++	jint channels = _GET_INT_FIELD(this, "channels");
+ 
+ 	jshort *buffer = (*env)->GetShortArrayElements(env, audio_data, NULL);
+-	snd_pcm_sframes_t frames_written = write_frames(pcm_handle, buffer + offset_in_shorts, frames_to_write, volume);
++	int frames_written = write_frames(pcm_handle, buffer + offset_in_shorts, frames_to_write, channels, volume);
+ 	(*env)->ReleaseShortArrayElements(env, audio_data, buffer, 0);
+ 
+ 	return frames_written;
+@@ -247,14 +295,16 @@ JNIEXPORT void JNICALL Java_android_media_AudioTrack_native_1pause(JNIEnv *env,
+ JNIEXPORT void JNICALL Java_android_media_AudioTrack_native_1release(JNIEnv *env, jobject this)
+ {
+ 	snd_pcm_t *pcm_handle = _PTR(_GET_LONG_FIELD(this, "pcm_handle"));
++	snd_pcm_drop(pcm_handle);
+ 	snd_pcm_close(pcm_handle);
+ }
+ 
+ JNIEXPORT jint JNICALL Java_android_media_AudioTrack_native_1getPlaybackHeadPosition(JNIEnv *env, jobject this)
+ {
+ 	snd_pcm_t *pcm_handle = _PTR(_GET_LONG_FIELD(this, "pcm_handle"));
+-	snd_pcm_sframes_t delay;
+-	snd_pcm_delay(pcm_handle, &delay);
++	snd_pcm_sframes_t delay = 0;
++	if (snd_pcm_delay(pcm_handle, &delay) < 0 || delay < 0)
++		return 0;
+ 
+ 	return delay;
+ }
+diff --git a/src/api-impl-jni/audio/audio.c b/src/api-impl-jni/audio/audio.c
+index 24f0978d..f1f0b9fd 100644
+--- a/src/api-impl-jni/audio/audio.c
++++ b/src/api-impl-jni/audio/audio.c
+@@ -1,21 +1,38 @@
+ #include <alsa/asoundlib.h>
++#include <stdio.h>
+ 
+ #include "audio.h"
+ 
+-void helper_hw_params_init(snd_pcm_t *pcm_handle, snd_pcm_hw_params_t *params, unsigned int rate, int channel_config, snd_pcm_format_t format, unsigned int *channels)
++/* Android channel configurations are either one of the deprecated
++ * CHANNEL_CONFIGURATION_* values or a CHANNEL_OUT_* / CHANNEL_IN_* bitmask.
++ * Roblox's FMOD backend still passes the deprecated stereo value 3. */
++unsigned int android_channel_count(int channel_config, bool is_capture)
+ {
+-	int ret;
+-
+ 	switch (channel_config) {
+-		case 2:
+-			*channels = 1;
+-			break;
+-		case 12:
+-			*channels = 2;
+-			break;
++		case 1: /* CHANNEL_CONFIGURATION_DEFAULT */
++			return is_capture ? 1 : 2;
++		case 2: /* CHANNEL_CONFIGURATION_MONO */
++		case 4: /* CHANNEL_OUT_MONO */
++		case 16: /* CHANNEL_IN_MONO */
++			return 1;
++		case 3: /* CHANNEL_CONFIGURATION_STEREO */
++		case 12: /* CHANNEL_OUT_STEREO / CHANNEL_IN_STEREO */
++			return 2;
+ 		default:
+-			*channels = 1;
++			if (channel_config > 0) {
++				unsigned int channels = __builtin_popcount((unsigned int)channel_config);
++				if (channels >= 1 && channels <= 8)
++					return channels;
++			}
++			return is_capture ? 1 : 2;
+ 	}
++}
++
++void helper_hw_params_init(snd_pcm_t *pcm_handle, snd_pcm_hw_params_t *params, unsigned int rate, int channel_config, snd_pcm_format_t format, bool is_capture, unsigned int *channels)
++{
++	int ret;
++
++	*channels = android_channel_count(channel_config, is_capture);
+ 
+ 	snd_pcm_hw_params_any(pcm_handle, params);
+ 
+diff --git a/src/api-impl-jni/audio/audio.h b/src/api-impl-jni/audio/audio.h
+index 0098b297..377f8480 100644
+--- a/src/api-impl-jni/audio/audio.h
++++ b/src/api-impl-jni/audio/audio.h
+@@ -1,5 +1,7 @@
+ #include <alsa/asoundlib.h>
++#include <stdbool.h>
+ 
+ #define PCM_DEVICE "default"
+ 
+-void helper_hw_params_init(snd_pcm_t *pcm_handle, snd_pcm_hw_params_t *params, unsigned int rate, int channel_config, snd_pcm_format_t format, unsigned int *channels);
++unsigned int android_channel_count(int channel_config, bool is_capture);
++void helper_hw_params_init(snd_pcm_t *pcm_handle, snd_pcm_hw_params_t *params, unsigned int rate, int channel_config, snd_pcm_format_t format, bool is_capture, unsigned int *channels);
+diff --git a/src/api-impl/android/media/AudioManager.java b/src/api-impl/android/media/AudioManager.java
+index 14693853..0c62bede 100644
+--- a/src/api-impl/android/media/AudioManager.java
++++ b/src/api-impl/android/media/AudioManager.java
+@@ -8,7 +8,18 @@ public class AudioManager {
+ 
+ 	public static final int STREAM_MUSIC = 0x3;
+ 
+-	private native void nativeSetStreamVolume(int volume);
++	public static final int ADJUST_LOWER = -1;
++	public static final int ADJUST_RAISE = 1;
++	public static final int ADJUST_SAME = 0;
++
++	/* Android applies the music stream volume on top of each app's own gain. Keep it
++	 * inside the emulated app: changing the host's Master mixer made the game louder
++	 * than the desktop and followed the user into every other application. */
++	private static volatile int musicVolume = 100;
++
++	public static float getMusicVolumeGain() {
++		return musicVolume / 100.0f;
++	}
+ 
+ 	public boolean isBluetoothA2dpOn() {
+ 		return false;
+@@ -56,7 +67,7 @@ public class AudioManager {
+ 	}
+ 
+ 	public int getStreamVolume(int streamType) {
+-		return 0; // arbitrary, shouldn't matter too much?
++		return streamType == STREAM_MUSIC ? musicVolume : 0;
+ 	}
+ 
+ 	public int getStreamMaxVolume(int streamType) {
+@@ -90,7 +101,8 @@ public class AudioManager {
+ 	}
+ 
+ 	public void setStreamVolume(int streamType, int index, int flags) {
+-		nativeSetStreamVolume(index);
++		if (streamType == STREAM_MUSIC)
++			musicVolume = index < 0 ? 0 : index > 100 ? 100 : index;
+ 	}
+ 
+ 	public boolean isStreamMute(int streamType) {
+@@ -135,7 +147,49 @@ public class AudioManager {
+ 	}
+ 
+ 	public AudioDeviceInfo[] getDevices(int mode) {
+-		return new AudioDeviceInfo[0];
++		java.util.List<AudioDeviceInfo> devices = new java.util.ArrayList<>();
++		if ((mode & GET_DEVICES_OUTPUTS) != 0)
++			devices.add(AudioDeviceInfo.SPEAKER);
++		if ((mode & GET_DEVICES_INPUTS) != 0)
++			devices.add(AudioDeviceInfo.MICROPHONE);
++		return devices.toArray(new AudioDeviceInfo[0]);
++	}
++
++	public boolean isVolumeFixed() {
++		return false;
++	}
++
++	public boolean isBluetoothScoAvailableOffCall() {
++		return false;
++	}
++
++	public void startBluetoothSco() {}
++
++	public AudioDeviceInfo getCommunicationDevice() {
++		return AudioDeviceInfo.SPEAKER;
++	}
++
++	public boolean setCommunicationDevice(AudioDeviceInfo device) {
++		return device != null && device.isSink();
++	}
++
++	public void clearCommunicationDevice() {}
++
++	public java.util.List<AudioDeviceInfo> getAvailableCommunicationDevices() {
++		return java.util.Collections.singletonList(AudioDeviceInfo.SPEAKER);
++	}
++
++	public int getStreamMinVolume(int streamType) {
++		return 0;
++	}
++
++	public void adjustStreamVolume(int streamType, int direction, int flags) {
++		if (streamType == STREAM_MUSIC)
++			setStreamVolume(streamType, musicVolume + direction, flags);
++	}
++
++	public boolean isCallScreeningModeSupported() {
++		return false;
+ 	}
+ 
+ 	public void registerAudioDeviceCallback(AudioDeviceCallback callback, Handler handler) {}
+diff --git a/src/api-impl/android/media/AudioTrack.java b/src/api-impl/android/media/AudioTrack.java
+index 615e65ea..46425016 100644
+--- a/src/api-impl/android/media/AudioTrack.java
++++ b/src/api-impl/android/media/AudioTrack.java
+@@ -105,7 +105,8 @@ public class AudioTrack {
+ 		}
+ 
+ 		int framesToWrite = sizeInBytes / channels / 2; // 2 means PCM16
+-		int ret = native_write(audioData, offsetInBytes, framesToWrite, volume);
++		float effectiveVolume = volume * AudioManager.getMusicVolumeGain();
++		int ret = native_write(audioData, offsetInBytes, framesToWrite, effectiveVolume);
+ 		if (ret > 0) {
+ 			playbackHeadPosition += ret;
+ 		}
+@@ -113,7 +114,16 @@ public class AudioTrack {
+ 	}
+ 
+ 	public int write(ByteBuffer audioData, int sizeInBytes, int writeMode) {
+-		int ret = write(audioData.array(), audioData.arrayOffset() + audioData.position(), sizeInBytes);
++		if (audioData.hasArray()) {
++			int ret = write(audioData.array(), audioData.arrayOffset() + audioData.position(), sizeInBytes);
++			audioData.position(audioData.position() + ret);
++			return ret;
++		}
++
++		/* Direct buffers are the common case for native audio engines. */
++		byte[] copy = new byte[sizeInBytes];
++		audioData.get(copy, 0, sizeInBytes);
++		int ret = write(copy, 0, sizeInBytes);
+ 		audioData.position(audioData.position() + ret);
+ 		return ret;
+ 	}
+@@ -128,7 +138,8 @@ public class AudioTrack {
+ 		}
+ 
+ 		int framesToWrite = sizeInShorts / channels;
+-		int ret = native_write(audioData, offsetInShorts, framesToWrite, volume);
++		float effectiveVolume = volume * AudioManager.getMusicVolumeGain();
++		int ret = native_write(audioData, offsetInShorts, framesToWrite, effectiveVolume);
+ 		if (ret > 0) {
+ 			playbackHeadPosition += ret;
+ 		}
+@@ -144,10 +155,18 @@ public class AudioTrack {
+ 	}
+ 
+ 	public int setStereoVolume(float leftVolume, float rightVolume) {
+-		this.volume = (leftVolume + rightVolume) / 2;
++		this.volume = clampVolume((leftVolume + rightVolume) / 2);
+ 		return 0;
+ 	}
+ 
++	private static float clampVolume(float value) {
++		if (value < 0.0f)
++			return 0.0f;
++		if (value > 1.0f)
++			return 1.0f;
++		return value;
++	}
++
+ 	public int getPlayState() {
+ 		return playbackState;
+ 	}
+@@ -159,11 +178,12 @@ public class AudioTrack {
+ 	}
+ 
+ 	public int getPlaybackHeadPosition() {
+-		return playbackHeadPosition - native_getPlaybackHeadPosition();
++		int position = playbackHeadPosition - native_getPlaybackHeadPosition();
++		return position < 0 ? 0 : position;
+ 	}
+ 
+ 	public int setVolume(float volume) {
+-		this.volume = volume;
++		this.volume = clampVolume(volume);
+ 		return 0;
+ 	}
+ 
+@@ -219,4 +239,12 @@ public class AudioTrack {
+ 			return this;
+ 		}
+ 	}
++
++	public static float getMinVolume() {
++		return 0.0f;
++	}
++
++	public static float getMaxVolume() {
++		return 1.0f;
++	}
+ }

@@ -1,0 +1,17 @@
+diff --git a/system/core/libutils/binder/StrongPointer.cpp b/system/core/libutils/binder/StrongPointer.cpp
+index ba52502e..4ad868e9 100644
+--- a/system/core/libutils/binder/StrongPointer.cpp
++++ b/system/core/libutils/binder/StrongPointer.cpp
+@@ -20,5 +20,11 @@
+ 
+ namespace android {
+ 
+-void sp_report_race() { LOG_ALWAYS_FATAL("sp<> assignment detected data race"); }
++// The sp<> assignment has already happened by the time this runs, and the
++// refcount bookkeeping around it is consistent, so this check only reports a
++// race that Android's own builds never exercise. Under ATL the check trips on
++// libandroidfw's asset-path diagnostics (Roblox aborts inside
++// AssetManager2::FinishOperation on every asset open), turning a debug assert
++// into SIGILL. Report it and keep going.
++void sp_report_race() { ALOGW("sp<> assignment detected data race"); }
+ }

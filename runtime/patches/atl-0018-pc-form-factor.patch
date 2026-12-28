@@ -1,0 +1,31 @@
+diff --git a/src/api-impl/android/content/pm/PackageManager.java b/src/api-impl/android/content/pm/PackageManager.java
+index 82e54538..665e511f 100644
+--- a/src/api-impl/android/content/pm/PackageManager.java
++++ b/src/api-impl/android/content/pm/PackageManager.java
+@@ -2184,6 +2184,11 @@ public class PackageManager {
+ 	 * @return Returns true if the devices supports the feature, else
+ 	 * false.
+ 	 */
++	/* the version only matters for features that have one (vulkan levels and the like): any version is fine */
++	public boolean hasSystemFeature(String name, int version) {
++		return hasSystemFeature(name);
++	}
++
+ 	public boolean hasSystemFeature(String name) {
+ 		switch (name) {
+ 			case "android.hardware.touchscreen.multitouch.distinct":
+@@ -2195,6 +2200,14 @@ public class PackageManager {
+ 				return System.getenv("ATL_IS_TELEVISION") != null;
+ 			case FEATURE_WATCH:
+ 				return System.getenv("ATL_IS_WATCH") != null;
++			case "android.hardware.type.pc":
++				return System.getenv("ATL_IS_PC") != null;
++			// what the Android runtime on ChromeOS reports; apps use it to treat the device as a laptop
++			case "org.chromium.arc":
++			case "org.chromium.arc.device_management":
++				return System.getenv("ATL_IS_CHROMEOS") != null;
++			case "android.hardware.touchscreen":
++				return System.getenv("ATL_IS_PC") == null;
+ 			default:
+ 				Slog.e(TAG, "!!!!!!! hasSystemFeature: case >" + name + "< is not implemented yet");
+ 				return false;
