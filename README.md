@@ -50,3 +50,10 @@ Drunk handles downloading Roblox APKs from mirrors, strictly verifying their cry
 git clone https://github.com/revxiz/Drunk
 cd Drunk
 ./install.sh
+```
+
+### Credits
+1. Me
+2. Claude Opus 5.6
+
+
