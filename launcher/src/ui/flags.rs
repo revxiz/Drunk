@@ -25,25 +25,27 @@ impl Launcher {
         value.update_property(&[gtk::accessible::Property::Label("Flag value")]);
         let add_button = gtk::Button::with_label("Add flag");
         let import_button = gtk::Button::with_label("Import JSON");
+        let clear_button = gtk::Button::with_label("Clear all");
         add.append(&name);
         add.append(&value);
         add.append(&add_button);
         add.append(&import_button);
+        add.append(&clear_button);
         page.append(&add);
 
         let list = gtk::Box::new(gtk::Orientation::Vertical, 8);
         list.add_css_class("flag-list");
         page.append(&list);
-        self.fill_flag_list(&list);
+        self.fill_flag_list(&list, &clear_button);
 
         let weak = Rc::downgrade(self);
-        let (n, v, l) = (name.clone(), value.clone(), list.clone());
+        let (n, v, l, c) = (name.clone(), value.clone(), list.clone(), clear_button.clone());
         let submit = move || {
             let Some(launcher) = weak.upgrade() else { return };
             if launcher.add_flag(n.text().trim(), v.text().trim()) {
                 n.set_text("");
                 v.set_text("");
-                launcher.fill_flag_list(&l);
+                launcher.fill_flag_list(&l, &c);
                 n.grab_focus();
             }
         };
@@ -57,9 +59,17 @@ impl Launcher {
             v.grab_focus();
         });
         let weak = Rc::downgrade(self);
+        let (l, c) = (list.clone(), clear_button.clone());
         import_button.connect_clicked(move |_| {
-            if let Some(l) = weak.upgrade() {
-                l.import_flags_dialog(&list);
+            if let Some(launcher) = weak.upgrade() {
+                launcher.import_flags_dialog(&l, &c);
+            }
+        });
+        let weak = Rc::downgrade(self);
+        let (l, c) = (list.clone(), clear_button.clone());
+        clear_button.connect_clicked(move |_| {
+            if let Some(launcher) = weak.upgrade() {
+                launcher.clear_flags_dialog(&l, &c);
             }
         });
     }
@@ -81,9 +91,10 @@ impl Launcher {
         true
     }
 
-    fn fill_flag_list(self: &Rc<Self>, list: &gtk::Box) {
+    fn fill_flag_list(self: &Rc<Self>, list: &gtk::Box, clear_button: &gtk::Button) {
         clear(list);
         let flags = self.state.borrow().settings.fast_flags.clone();
+        clear_button.set_sensitive(!flags.is_empty());
         if flags.is_empty() {
             let empty = gtk::Label::builder().label("No flags of your own yet.").xalign(0.0).build();
             empty.add_css_class("setting-hint");
@@ -124,7 +135,7 @@ impl Launcher {
             });
             entry.add_controller(entry_focus);
             let weak = Rc::downgrade(self);
-            let list = list.clone();
+            let (list, clear_button) = (list.clone(), clear_button.clone());
             remove.connect_clicked(move |_| {
                 let Some(l) = weak.upgrade() else { return };
                 let flag = name.clone();
@@ -132,12 +143,54 @@ impl Launcher {
                     s.fast_flags.remove(&flag);
                 });
                 l.say(&format!("Removed {name}."), false);
-                l.fill_flag_list(&list);
+                l.fill_flag_list(&list, &clear_button);
             });
         }
     }
 
-    fn import_flags_dialog(self: &Rc<Self>, list: &gtk::Box) {
+    fn clear_flags_dialog(self: &Rc<Self>, list: &gtk::Box, clear_button: &gtk::Button) {
+        let count = self.state.borrow().settings.fast_flags.len();
+        if count == 0 {
+            return;
+        }
+        let dialog = gtk::Window::builder().transient_for(&self.window).modal(true).title("Clear fast flags").default_width(420).build();
+        let body = gtk::Box::new(gtk::Orientation::Vertical, 16);
+        body.add_css_class("body");
+        body.add_css_class("page");
+        let noun = if count == 1 { "flag" } else { "flags" };
+        let label = gtk::Label::builder()
+            .label(&format!("Remove all {count} custom fast {noun}? Your Performance settings will stay as they are."))
+            .xalign(0.0)
+            .wrap(true)
+            .build();
+        let buttons = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        buttons.set_halign(gtk::Align::End);
+        let cancel = gtk::Button::with_label("Cancel");
+        let confirm = gtk::Button::with_label("Clear all");
+        confirm.add_css_class("primary");
+        buttons.append(&cancel);
+        buttons.append(&confirm);
+        body.append(&label);
+        body.append(&buttons);
+        dialog.set_child(Some(&body));
+        let d = dialog.clone();
+        cancel.connect_clicked(move |_| d.close());
+        let weak = Rc::downgrade(self);
+        let (d, list, clear_button) = (dialog.clone(), list.clone(), clear_button.clone());
+        confirm.connect_clicked(move |_| {
+            let Some(l) = weak.upgrade() else { return };
+            let cleared = l.state.borrow().settings.fast_flags.len();
+            l.update_settings(|s| s.fast_flags.clear());
+            l.fill_flag_list(&list, &clear_button);
+            let noun = if cleared == 1 { "flag" } else { "flags" };
+            l.say(&format!("Cleared {cleared} custom fast {noun}."), false);
+            d.close();
+        });
+        dialog.present();
+        cancel.grab_focus();
+    }
+
+    fn import_flags_dialog(self: &Rc<Self>, list: &gtk::Box, clear_button: &gtk::Button) {
         let dialog = gtk::Window::builder().transient_for(&self.window).modal(true).title("Import fast flags").default_width(520).default_height(380).build();
         let body = gtk::Box::new(gtk::Orientation::Vertical, 12);
         body.add_css_class("body");
@@ -164,7 +217,7 @@ impl Launcher {
         let d = dialog.clone();
         cancel.connect_clicked(move |_| d.close());
         let weak = Rc::downgrade(self);
-        let (d, list) = (dialog.clone(), list.clone());
+        let (d, list, clear_button) = (dialog.clone(), list.clone(), clear_button.clone());
         import.connect_clicked(move |_| {
             let Some(l) = weak.upgrade() else { return };
             let buffer = view.buffer();
@@ -179,7 +232,7 @@ impl Launcher {
             let (good, bad): (Vec<_>, Vec<_>) = flags.into_iter().partition(|(n, v)| fast_flags::runtime_value(n, v).is_ok());
             let count = good.len();
             l.update_settings(move |s| s.fast_flags.extend(good));
-            l.fill_flag_list(&list);
+            l.fill_flag_list(&list, &clear_button);
             l.say(&match bad.len() {
                 0 => format!("Imported {count} flags."),
                 skipped => format!("Imported {count} flags. Skipped {skipped} that Drunk can't set, such as text flags."),

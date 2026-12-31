@@ -1,9 +1,9 @@
 diff --git a/src/api-impl-jni/app_quirks/roblox.c b/src/api-impl-jni/app_quirks/roblox.c
 new file mode 100644
-index 00000000..a8523d28
+index 0000000..ae4f0d3
 --- /dev/null
 +++ b/src/api-impl-jni/app_quirks/roblox.c
-@@ -0,0 +1,322 @@
+@@ -0,0 +1,326 @@
 +/* Roblox engine (libroblox.so) state that has no Android API. Nothing here changes Roblox's
 + * code: fast flag values are data, and the mouse lock state is read the way Roblox's own
 + * NativeInputInterface.nativeGetMainWindowIsMouseLockedCenter reads it. Every layout is
@@ -114,8 +114,11 @@ index 00000000..a8523d28
 +{
 +	*matches_out = 0;
 +	const char *name_string = find_name_string(name);
-+	if (!name_string)
++	if (!name_string) {
++		*matches_out = -1;
 +		return NULL;
++	}
++	size_t name_len = strlen(name);
 +	uintptr_t relro_start = 0, relro_end = 0;
 +	for (int i = 0; i < image_phnum; i++) {
 +		if (image_phdrs[i].p_type == PT_GNU_RELRO) {
@@ -132,7 +135,7 @@ index 00000000..a8523d28
 +		const uintptr_t *slot = (const uintptr_t *)((image_base + ph->p_vaddr + 15) & ~(uintptr_t)7);
 +		const uintptr_t *end = (const uintptr_t *)(image_base + ph->p_vaddr + ph->p_memsz) - 1;
 +		for (; slot < end; slot++) {
-+			if (slot[0] != (uintptr_t)name_string || slot[1] != strlen(name))
++			if (slot[0] != (uintptr_t)name_string || slot[1] != name_len)
 +				continue;
 +			if ((uintptr_t)(slot - 1) >= relro_start && (uintptr_t)(slot - 1) < relro_end)
 +				continue;
@@ -168,9 +171,10 @@ index 00000000..a8523d28
 +		return;
 +	int matches;
 +	if (!flag->address && !(flag->address = find_flag_value(flag->name, &matches))) {
-+		/* the library is mapped before its static constructors register the flags */
-+		if (matches > 0 || ++flag->lookups == 30) {
-+			fprintf(stderr, "ATL: Roblox flag %s not found in this build (%d candidates), left alone\n", flag->name, matches);
++		/* the library is mapped before its static constructors register the flags;
++		 * if the name string itself isn't in read-only data (matches < 0), retries can't find it */
++		if (matches != 0 || ++flag->lookups == 30) {
++			fprintf(stderr, "ATL: Roblox flag %s not found in this build (%d candidates), left alone\n", flag->name, matches < 0 ? 0 : matches);
 +			flag->missing = true;
 +		}
 +		return;
@@ -328,7 +332,7 @@ index 00000000..a8523d28
 +}
 diff --git a/src/api-impl-jni/app_quirks/roblox.h b/src/api-impl-jni/app_quirks/roblox.h
 new file mode 100644
-index 00000000..221558d2
+index 0000000..221558d
 --- /dev/null
 +++ b/src/api-impl-jni/app_quirks/roblox.h
 @@ -0,0 +1,15 @@

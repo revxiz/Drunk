@@ -4,6 +4,10 @@ All notable changes to this project will be documented in this file.
 
 ## [0.2.1] - 2026-12-31
 
+### Added
+
+- "Clear all" button (with confirmation) on the Fast flags page to wipe all custom flags at once.
+
 ### Fixed
 
 - First typed letter no longer gets deleted in chat or search boxes.
@@ -12,6 +16,7 @@ All notable changes to this project will be documented in this file.
 - `Escape` and clicking outside unfocus chat cleanly without opening the pause menu or sticking movement keys.
 - Re-opening in-game chat with `/` works reliably after closing chat.
 - Fixed password masking, text length limits, and cursor/emoji offsets in text fields.
+- Stopped ATL from re-scanning nonexistent fast flags every second for 30 seconds on startup (fixes long startup freezes when many obsolete flags are configured).
 
 ## [0.2.0] - 2026-12-28
 

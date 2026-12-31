@@ -176,6 +176,9 @@ mod tests {
         settings.fast_flags.insert("FFlagDebugSkyGray".into(), "true".into());
         settings.save(&path).unwrap();
         assert_eq!(Settings::load(&path), settings);
+        settings.fast_flags.clear();
+        settings.save(&path).unwrap();
+        assert!(Settings::load(&path).fast_flags.is_empty());
     }
 
     #[test]
