@@ -1,0 +1,1439 @@
+diff --git a/src/api-impl-jni/app/android_app_Activity.c b/src/api-impl-jni/app/android_app_Activity.c
+index ec83017..23545c1 100644
+--- a/src/api-impl-jni/app/android_app_Activity.c
++++ b/src/api-impl-jni/app/android_app_Activity.c
+@@ -99,6 +99,8 @@ static void activity_focus(JNIEnv *env, jobject activity)
+ static bool widget_takes_text_input(GtkWidget *widget)
+ {
+ 	static GType webkit_web_view_type;
++	if (!widget || !gtk_widget_get_mapped(widget) || !gtk_widget_is_sensitive(widget))
++		return false;
+ 	if (!webkit_web_view_type)
+ 		webkit_web_view_type = g_type_from_name("WebKitWebView");
+ 	return GTK_IS_EDITABLE(widget) || GTK_IS_TEXT_VIEW(widget) ||
+@@ -132,16 +134,28 @@ static void track_held_key(guint keycode, int action, JNIEnv *env, jobject key_e
+ 	}
+ }
+ 
+-static void cancel_held_keys(GObject *object, GParamSpec *pspec, gpointer user_data)
++static bool is_held_key(guint keycode)
+ {
+-	if (gtk_window_is_active(window))
+-		return;
+-	atl_mouse_release_held_buttons();
++	if (!held_keys)
++		return false;
++	for (guint i = 0; i < held_keys->len; i++) {
++		if (g_array_index(held_keys, struct held_key, i).keycode == keycode)
++			return true;
++	}
++	return false;
++}
++
++static void release_held_keys(void)
++{
++	atl_key_repeat_reset_all();
+ 	if (!held_keys || !held_keys->len)
+ 		return;
++	guint len = held_keys->len;
++	struct held_key *snapshot = g_memdup2(held_keys->data, len * sizeof(struct held_key));
++	g_array_set_size(held_keys, 0);
+ 	JNIEnv *env = atl_push_local_frame();
+-	for (guint i = 0; activity_current && i < held_keys->len; i++) {
+-		struct held_key *key = &g_array_index(held_keys, struct held_key, i);
++	for (guint i = 0; activity_current && i < len; i++) {
++		struct held_key *key = &snapshot[i];
+ 		jobject key_event = (*env)->NewObject(env, handle_cache.key_event.class, handle_cache.key_event.constructor, (jlong)0, (jlong)0,
+ 		                                      1 /* ACTION_UP */, key->android_keycode, 0, 0, 0, key->scan_code, 0x20 /* FLAG_CANCELED */, 0x101 /* SOURCE_KEYBOARD */);
+ 		(*env)->CallBooleanMethod(env, activity_current, handle_cache.activity.dispatchKeyEvent, key_event);
+@@ -149,20 +163,28 @@ static void cancel_held_keys(GObject *object, GParamSpec *pspec, gpointer user_d
+ 			atl_report_exception(env);
+ 	}
+ 	atl_pop_local_frame(env);
+-	g_array_set_size(held_keys, 0);
++	g_free(snapshot);
+ }
+ 
+-/* Android delivers key events to the window, so Activity.dispatchKeyEvent (and with it
+- * onKeyDown/onKeyUp) sees every key that a focused view doesn't take. This runs in the
+- * capture phase so GtkWindow's own bindings (Tab and arrow focus moves) don't eat keys first. */
+-static gboolean activity_key_event(GtkEventControllerKey *controller, int action, guint keyval, guint keycode, GdkModifierType state)
++static void cancel_held_keys(GObject *object, GParamSpec *pspec, gpointer user_data)
++{
++	if (gtk_window_is_active(window))
++		return;
++	atl_mouse_release_held_buttons();
++	release_held_keys();
++}
++
++static void on_window_focus_widget_changed(GObject *object, GParamSpec *pspec, gpointer user_data)
+ {
+-	if (!activity_current)
+-		return FALSE;
+ 	GtkWidget *focus = gtk_root_get_focus(GTK_ROOT(window));
+ 	if (focus && widget_takes_text_input(focus))
+-		return FALSE;
++		release_held_keys();
++}
+ 
++gboolean atl_activity_dispatch_key_event(GtkEventControllerKey *controller, int action, guint keyval, guint keycode, GdkModifierType state)
++{
++	if (!activity_current)
++		return FALSE;
+ 	JNIEnv *env = atl_push_local_frame();
+ 	jobject key_event = atl_key_event_new(env, controller, action, keyval, keycode, state);
+ 	track_held_key(keycode, action, env, key_event);
+@@ -174,6 +196,26 @@ static gboolean activity_key_event(GtkEventControllerKey *controller, int action
+ 	return ret;
+ }
+ 
++/* Android delivers key events to the window, so Activity.dispatchKeyEvent (and with it
++ * onKeyDown/onKeyUp) sees every key that a focused view doesn't take. This runs in the
++ * capture phase so GtkWindow's own bindings (Tab and arrow focus moves) don't eat keys first. */
++static gboolean activity_key_event(GtkEventControllerKey *controller, int action, guint keyval, guint keycode, GdkModifierType state)
++{
++	if (!activity_current)
++		return FALSE;
++	GtkWidget *focus = gtk_root_get_focus(GTK_ROOT(window));
++	if (focus && widget_takes_text_input(focus)) {
++		if (action == 1 /* ACTION_UP */) {
++			if (is_held_key(keycode))
++				return atl_activity_dispatch_key_event(controller, action, keyval, keycode, state);
++			atl_key_repeat_reset(keycode);
++		}
++		return FALSE;
++	}
++
++	return atl_activity_dispatch_key_event(controller, action, keyval, keycode, state);
++}
++
+ static gboolean activity_key_pressed(GtkEventControllerKey *controller, guint keyval, guint keycode, GdkModifierType state, gpointer user_data)
+ {
+ 	/* F11 toggles fullscreen like desktop apps (and desktop Roblox) do */
+@@ -208,6 +250,7 @@ static void install_activity_key_controller(void)
+ 	g_signal_connect(controller, "key-released", G_CALLBACK(activity_key_released), NULL);
+ 	gtk_widget_add_controller(GTK_WIDGET(window), controller);
+ 	g_signal_connect(window, "notify::is-active", G_CALLBACK(cancel_held_keys), NULL);
++	g_signal_connect(window, "notify::focus-widget", G_CALLBACK(on_window_focus_widget_changed), NULL);
+ 	installed = true;
+ }
+ 
+diff --git a/src/api-impl-jni/app/android_app_Activity.h b/src/api-impl-jni/app/android_app_Activity.h
+index fc12333..a636a71 100644
+--- a/src/api-impl-jni/app/android_app_Activity.h
++++ b/src/api-impl-jni/app/android_app_Activity.h
+@@ -1,6 +1,8 @@
++#include <gtk/gtk.h>
+ #include <jni.h>
+ 
+ void activity_start(JNIEnv *env, jobject activity_object);
+ void activity_window_ready(void);
+ void activity_close_all(void);
+ void current_activity_back_pressed(void);
++gboolean atl_activity_dispatch_key_event(GtkEventControllerKey *controller, int action, guint keyval, guint keycode, GdkModifierType state);
+diff --git a/src/api-impl-jni/views/android_view_View.c b/src/api-impl-jni/views/android_view_View.c
+index 58b5f71..7c7eca7 100644
+--- a/src/api-impl-jni/views/android_view_View.c
++++ b/src/api-impl-jni/views/android_view_View.c
+@@ -1183,10 +1183,7 @@ JNIEXPORT void JNICALL Java_android_view_View_native_1setLayoutParams(JNIEnv *en
+ 	gtk_widget_set_halign(widget, halign);
+ 	gtk_widget_set_valign(widget, valign);
+ 
+-	if (width > 0)
+-		g_object_set(G_OBJECT(widget), "width-request", width, NULL);
+-	if (height > 0)
+-		g_object_set(G_OBJECT(widget), "height-request", height, NULL);
++	g_object_set(G_OBJECT(widget), "width-request", width > 0 ? width : -1, "height-request", height > 0 ? height : -1, NULL);
+ 
+ 	GtkWidget *parent = gtk_widget_get_parent(widget);
+ 	// if parent is Java widget, it will handle the margins by itself
+@@ -1234,6 +1231,15 @@ JNIEXPORT void JNICALL Java_android_view_View_native_1setVisibility(JNIEnv *env,
+ 	GtkWidget *widget = GTK_WIDGET(_PTR(widget_ptr));
+ 	GtkWidget *wrapper = gtk_widget_get_parent(widget);
+ 
++	if (visibility != android_view_View_VISIBLE || !sensitive || alpha == 0.0f) {
++		GtkRoot *root = gtk_widget_get_root(widget);
++		if (root) {
++			GtkWidget *focus = gtk_root_get_focus(root);
++			if (focus == widget || (wrapper && (focus == wrapper || (focus && gtk_widget_is_ancestor(focus, wrapper)))))
++				gtk_root_set_focus(root, NULL);
++		}
++	}
++
+ 	atl_safe_gtk_widget_set_visible(wrapper, visibility != android_view_View_GONE);
+ 	gtk_widget_set_opacity(wrapper, (visibility != android_view_View_INVISIBLE) * alpha);
+ 	if (!JAVA_IS_WIDGET(widget))
+@@ -1598,17 +1604,28 @@ JNIEXPORT void JNICALL Java_android_view_View_nativeRequestFocus(JNIEnv *env, jo
+ {
+ 	GtkWidget *widget = GTK_WIDGET(_PTR(widget_ptr));
+ 	GtkWidget *wrapper = gtk_widget_get_parent(widget);
+-	if (gtk_widget_get_focusable(widget))
+-		gtk_widget_grab_focus(widget);
+-	else
+-		gtk_widget_grab_focus(wrapper);
++	GtkWidget *target = gtk_widget_get_focusable(widget) ? widget : wrapper;
++	if (!target || gtk_widget_has_focus(target))
++		return;
++	gtk_widget_grab_focus(target);
++}
++
++JNIEXPORT void JNICALL Java_android_view_View_nativeClearFocus(JNIEnv *env, jobject this, jlong widget_ptr)
++{
++	GtkWidget *widget = GTK_WIDGET(_PTR(widget_ptr));
++	GtkWidget *wrapper = gtk_widget_get_parent(widget);
++	if (!gtk_widget_has_focus(widget) && (!wrapper || !gtk_widget_has_focus(wrapper)))
++		return;
++	GtkRoot *root = gtk_widget_get_root(widget);
++	if (root)
++		gtk_root_set_focus(root, NULL);
+ }
+ 
+ JNIEXPORT jboolean JNICALL Java_android_view_View_nativeIsFocused(JNIEnv *env, jobject this, jlong widget_ptr)
+ {
+ 	GtkWidget *widget = GTK_WIDGET(_PTR(widget_ptr));
+ 	GtkWidget *wrapper = gtk_widget_get_parent(widget);
+-	return gtk_widget_has_focus(widget) || gtk_widget_has_focus(wrapper);
++	return gtk_widget_has_focus(widget) || (wrapper && gtk_widget_has_focus(wrapper));
+ }
+ 
+ JNIEXPORT void JNICALL Java_android_view_View_native_1keep_1screen_1on(JNIEnv *env, jobject this, jlong widget_ptr, jboolean enable)
+diff --git a/src/api-impl-jni/widgets/WrapperWidget.c b/src/api-impl-jni/widgets/WrapperWidget.c
+index bf9bc0a..c3a3e71 100644
+--- a/src/api-impl-jni/widgets/WrapperWidget.c
++++ b/src/api-impl-jni/widgets/WrapperWidget.c
+@@ -1,4 +1,5 @@
+ #include <gtk/gtk.h>
++#include <string.h>
+ 
+ #include "../defines.h"
+ #include "../util.h"
+@@ -129,6 +130,10 @@ void wrapper_widget_measure(GtkWidget *widget, GtkOrientation orientation, int f
+ 		*minimum = *natural = wrapper->layout_width;
+ 	} else if (orientation == GTK_ORIENTATION_VERTICAL && (wrapper->layout_height > 0)) {
+ 		*minimum = *natural = wrapper->layout_height;
++		if (minimum_baseline && *minimum_baseline >= *minimum)
++			*minimum_baseline = -1;
++		if (natural_baseline && *natural_baseline >= *natural)
++			*natural_baseline = -1;
+ 	}
+ }
+ 
+@@ -500,6 +505,19 @@ static int key_repeat(GtkEventControllerKey *controller, int action, guint keyco
+ 	return repeat;
+ }
+ 
++void atl_key_repeat_reset(guint keycode)
++{
++	if (keycode < G_N_ELEMENTS(key_repeat_count))
++		key_repeat_count[keycode] = 0;
++}
++
++void atl_key_repeat_reset_all(void)
++{
++	memset(key_repeat_count, 0, sizeof(key_repeat_count));
++	g_clear_pointer(&last_key_event, gdk_event_unref);
++	last_key_repeat = 0;
++}
++
+ jobject atl_key_event_new(JNIEnv *env, GtkEventControllerKey *controller, int action, guint keyval, guint keycode, GdkModifierType state)
+ {
+ 	int scan_code = keycode >= EVDEV_OFFSET ? keycode - EVDEV_OFFSET : 0;
+diff --git a/src/api-impl-jni/widgets/WrapperWidget.h b/src/api-impl-jni/widgets/WrapperWidget.h
+index 815ae26..8c40c4b 100644
+--- a/src/api-impl-jni/widgets/WrapperWidget.h
++++ b/src/api-impl-jni/widgets/WrapperWidget.h
+@@ -45,5 +45,7 @@ void wrapper_widget_register_invalidation_listener(WrapperWidget *wrapper);
+ 
+ void _setOnTouchListener(JNIEnv *env, jobject this, GtkWidget *widget);
+ jobject atl_key_event_new(JNIEnv *env, GtkEventControllerKey *controller, int action, guint keyval, guint keycode, GdkModifierType state);
++void atl_key_repeat_reset(guint keycode);
++void atl_key_repeat_reset_all(void);
+ 
+ #endif
+diff --git a/src/api-impl-jni/widgets/android_widget_EditText.c b/src/api-impl-jni/widgets/android_widget_EditText.c
+index 4e8092e..4f7487c 100644
+--- a/src/api-impl-jni/widgets/android_widget_EditText.c
++++ b/src/api-impl-jni/widgets/android_widget_EditText.c
+@@ -1,15 +1,231 @@
+ #include <gtk/gtk.h>
++#include <string.h>
+ 
+ #include "../defines.h"
+ #include "../util.h"
++#include "../app/android_app_Activity.h"
+ #include "../views/pointer_capture.h"
+ 
+ #include "WrapperWidget.h"
++#include "edittext_logic.h"
+ 
+ #include "../generated_headers/android_widget_EditText.h"
+ 
++#define KEYCODE_ENTER    66
++#define ACTION_DOWN      0
++#define IME_MASK_ACTION  0xff
++
++struct edittext_state {
++	GtkText *gtk_text;
++	jobject view_weak;
++	GList *text_watchers;
++	jobject editor_action_listener;
++	jmethodID editor_action_method;
++	jmethodID on_selection_changed_method;
++	char *last_text;
++	int last_sel_start;
++	int last_sel_end;
++	int input_type;
++	int ime_options;
++	gboolean select_all_on_focus;
++};
++
++static struct edittext_state *get_state(GtkText *gtk_text)
++{
++	return g_object_get_data(G_OBJECT(gtk_text), "edittext_state");
++}
++
++static void edittext_state_free(gpointer data)
++{
++	struct edittext_state *state = data;
++	JNIEnv *env = get_jni_env();
++	if (env) {
++		for (GList *l = state->text_watchers; l != NULL; l = l->next)
++			_UNREF(l->data);
++		if (state->editor_action_listener)
++			_UNREF(state->editor_action_listener);
++		if (state->view_weak)
++			_WEAK_UNREF(state->view_weak);
++	}
++	g_list_free(state->text_watchers);
++	g_free(state->last_text);
++	g_free(state);
++}
++
++static void get_selection_utf16(GtkText *gtk_text, int *out_start, int *out_end)
++{
++	int cursor_pos = 0;
++	int selection_bound = 0;
++	g_object_get(G_OBJECT(gtk_text), "cursor-position", &cursor_pos, "selection-bound", &selection_bound, NULL);
++	const char *text = gtk_entry_buffer_get_text(gtk_text_get_buffer(gtk_text));
++	if (out_start)
++		*out_start = atl_utf8_cp_to_utf16(text, selection_bound);
++	if (out_end)
++		*out_end = atl_utf8_cp_to_utf16(text, cursor_pos);
++}
++
++static void selection_notify_cb(GObject *object, GParamSpec *pspec, struct edittext_state *state)
++{
++	int sel_start = 0, sel_end = 0;
++	get_selection_utf16(GTK_TEXT(object), &sel_start, &sel_end);
++	if (sel_start == state->last_sel_start && sel_end == state->last_sel_end)
++		return;
++	state->last_sel_start = sel_start;
++	state->last_sel_end = sel_end;
++
++	if (!state->view_weak || !state->on_selection_changed_method)
++		return;
++	JNIEnv *env = atl_push_local_frame();
++	jobject view = (*env)->NewLocalRef(env, state->view_weak);
++	if (view) {
++		(*env)->CallVoidMethod(env, view, state->on_selection_changed_method, (jint)sel_start, (jint)sel_end);
++		if ((*env)->ExceptionCheck(env))
++			atl_report_exception(env);
++	}
++	atl_pop_local_frame(env);
++}
++
++static void has_focus_cb(GtkWidget *widget, GParamSpec *pspec, struct edittext_state *state)
++{
++	if (state->select_all_on_focus && gtk_widget_has_focus(widget))
++		gtk_editable_select_region(GTK_EDITABLE(widget), 0, -1);
++}
++
++static void changed_cb(GtkEditable *self, struct edittext_state *state)
++{
++	const char *new_text = gtk_editable_get_text(self);
++	if (!new_text)
++		new_text = "";
++	int start = 0, before = 0, count = 0;
++	atl_text_diff_utf16(state->last_text, new_text, &start, &before, &count);
++
++	char *old_text = state->last_text;
++	state->last_text = g_strdup(new_text);
++
++	if (!state->text_watchers) {
++		g_free(old_text);
++		return;
++	}
++
++	JNIEnv *env = atl_push_local_frame();
++	guint n = g_list_length(state->text_watchers);
++	jobject *snapshot = g_new(jobject, n);
++	guint idx = 0;
++	for (GList *l = state->text_watchers; l != NULL; l = l->next)
++		snapshot[idx++] = (*env)->NewGlobalRef(env, l->data);
++
++	jclass ssb_class = (*env)->FindClass(env, "android/text/SpannableStringBuilder");
++	jmethodID ssb_ctor = _METHOD(ssb_class, "<init>", "(Ljava/lang/CharSequence;)V");
++	jstring old_jstr = _JSTRING(old_text ? old_text : "");
++	jstring new_jstr = _JSTRING(new_text);
++	jobject text_obj = (*env)->NewObject(env, ssb_class, ssb_ctor, new_jstr);
++
++	for (guint i = 0; i < n; i++) {
++		jobject watcher = snapshot[i];
++		jclass watcher_class = _CLASS(watcher);
++		jmethodID before_m = _METHOD(watcher_class, "beforeTextChanged", "(Ljava/lang/CharSequence;III)V");
++		(*env)->CallVoidMethod(env, watcher, before_m, old_jstr, (jint)start, (jint)before, (jint)count);
++		if ((*env)->ExceptionCheck(env))
++			atl_report_exception(env);
++
++		jmethodID on_m = _METHOD(watcher_class, "onTextChanged", "(Ljava/lang/CharSequence;III)V");
++		(*env)->CallVoidMethod(env, watcher, on_m, text_obj, (jint)start, (jint)before, (jint)count);
++		if ((*env)->ExceptionCheck(env))
++			atl_report_exception(env);
++
++		jmethodID after_m = _METHOD(watcher_class, "afterTextChanged", "(Landroid/text/Editable;)V");
++		(*env)->CallVoidMethod(env, watcher, after_m, text_obj);
++		if ((*env)->ExceptionCheck(env))
++			atl_report_exception(env);
++		(*env)->DeleteLocalRef(env, watcher_class);
++	}
++
++	for (guint i = 0; i < n; i++)
++		(*env)->DeleteGlobalRef(env, snapshot[i]);
++	g_free(snapshot);
++	atl_pop_local_frame(env);
++	g_free(old_text);
++}
++
++static void on_activate(GtkText *gtk_text, struct edittext_state *state)
++{
++	if (!state->editor_action_listener || !state->editor_action_method || !state->view_weak)
++		return;
++	JNIEnv *env = atl_push_local_frame();
++	jobject view = (*env)->NewLocalRef(env, state->view_weak);
++	if (view) {
++		int action_id = state->ime_options & IME_MASK_ACTION;
++		jobject key_event = (*env)->NewObject(env, handle_cache.key_event.class, handle_cache.key_event.constructor,
++		                                      (jlong)0, (jlong)0, ACTION_DOWN, KEYCODE_ENTER, 0, 0, 0, 0, 0, 0x101 /* SOURCE_KEYBOARD */);
++		(*env)->CallBooleanMethod(env, state->editor_action_listener, state->editor_action_method, view, (jint)action_id, key_event);
++		if ((*env)->ExceptionCheck(env))
++			atl_report_exception(env);
++	}
++	atl_pop_local_frame(env);
++}
++
++static gboolean is_edittext_forward_key(guint keyval)
++{
++	if (keyval >= GDK_KEY_F1 && keyval <= GDK_KEY_F12)
++		return TRUE;
++	switch (keyval) {
++		case GDK_KEY_Escape:
++		case GDK_KEY_Tab:
++		case GDK_KEY_ISO_Left_Tab:
++		case GDK_KEY_Up:
++		case GDK_KEY_Down:
++		case GDK_KEY_Page_Up:
++		case GDK_KEY_Page_Down:
++			return TRUE;
++		default:
++			return FALSE;
++	}
++}
++
++static gboolean is_edittext_trap_focus_key(guint keyval)
++{
++	switch (keyval) {
++		case GDK_KEY_Escape:
++		case GDK_KEY_Tab:
++		case GDK_KEY_ISO_Left_Tab:
++		case GDK_KEY_Up:
++		case GDK_KEY_Down:
++			return TRUE;
++		default:
++			return FALSE;
++	}
++}
++
++static gboolean on_wrapper_key_capture(GtkEventControllerKey *controller, guint keyval, guint keycode, GdkModifierType mod_state, struct edittext_state *state)
++{
++	if ((keyval == GDK_KEY_Return || keyval == GDK_KEY_ISO_Enter || keyval == GDK_KEY_KP_Enter) &&
++	    (mod_state & GDK_SHIFT_MASK) && atl_input_type_is_multiline(state->input_type)) {
++		GtkEditable *editable = GTK_EDITABLE(state->gtk_text);
++		gtk_editable_delete_selection(editable);
++		int pos = gtk_editable_get_position(editable);
++		gtk_editable_insert_text(editable, "\n", 1, &pos);
++		gtk_editable_set_position(editable, pos);
++		return TRUE;
++	}
++	return FALSE;
++}
++
++static gboolean on_wrapper_key_pressed(GtkEventControllerKey *controller, guint keyval, guint keycode, GdkModifierType mod_state, struct edittext_state *state)
++{
++	if (is_edittext_forward_key(keyval)) {
++		gboolean handled = atl_activity_dispatch_key_event(controller, ACTION_DOWN, keyval, keycode, mod_state);
++		return handled || is_edittext_trap_focus_key(keyval);
++	}
++	return FALSE;
++}
++
+ JNIEXPORT jlong JNICALL Java_android_widget_EditText_native_1constructor(JNIEnv *env, jobject this, jobject context, jobject attrs)
+ {
++	/* Android never selects all text on focus unless setSelectAllOnFocus(true) is set. */
++	GtkSettings *settings = gtk_settings_get_default();
++	if (settings)
++		g_object_set(settings, "gtk-entry-select-on-focus", FALSE, NULL);
++
+ 	GtkWidget *wrapper = g_object_ref(wrapper_widget_new());
+ 	GtkWidget *gtk_text = gtk_text_new();
+ 	if (atl_hide_cursor_enabled())
+@@ -17,6 +233,31 @@ JNIEXPORT jlong JNICALL Java_android_widget_EditText_native_1constructor(JNIEnv
+ 	wrapper_widget_set_child(WRAPPER_WIDGET(wrapper), gtk_text);
+ 	wrapper_widget_set_jobject(WRAPPER_WIDGET(wrapper), env, this);
+ 	wrapper_widget_register_invalidation_listener(WRAPPER_WIDGET(wrapper));
++	WRAPPER_WIDGET(wrapper)->needs_allocation = true;
++
++	struct edittext_state *state = g_new0(struct edittext_state, 1);
++	state->gtk_text = GTK_TEXT(gtk_text);
++	state->view_weak = _WEAK_REF(this);
++	state->on_selection_changed_method = _METHOD(_CLASS(this), "onSelectionChanged", "(II)V");
++	state->last_text = g_strdup("");
++	g_object_set_data_full(G_OBJECT(gtk_text), "edittext_state", state, edittext_state_free);
++
++	g_signal_connect(GTK_EDITABLE(gtk_text), "changed", G_CALLBACK(changed_cb), state);
++	g_signal_connect(gtk_text, "activate", G_CALLBACK(on_activate), state);
++	g_signal_connect(gtk_text, "notify::cursor-position", G_CALLBACK(selection_notify_cb), state);
++	g_signal_connect(gtk_text, "notify::selection-bound", G_CALLBACK(selection_notify_cb), state);
++	g_signal_connect(gtk_text, "notify::has-focus", G_CALLBACK(has_focus_cb), state);
++
++	GtkEventController *cap_key_ctrl = gtk_event_controller_key_new();
++	gtk_event_controller_set_propagation_phase(cap_key_ctrl, GTK_PHASE_CAPTURE);
++	g_signal_connect(cap_key_ctrl, "key-pressed", G_CALLBACK(on_wrapper_key_capture), state);
++	gtk_widget_add_controller(wrapper, cap_key_ctrl);
++
++	GtkEventController *key_ctrl = gtk_event_controller_key_new();
++	gtk_event_controller_set_propagation_phase(key_ctrl, GTK_PHASE_BUBBLE);
++	g_signal_connect(key_ctrl, "key-pressed", G_CALLBACK(on_wrapper_key_pressed), state);
++	gtk_widget_add_controller(wrapper, key_ctrl);
++
+ 	return _INTPTR(gtk_text);
+ }
+ 
+@@ -27,106 +268,175 @@ JNIEXPORT jstring JNICALL Java_android_widget_EditText_native_1getText(JNIEnv *e
+ 	return _JSTRING(text);
+ }
+ 
+-struct changed_callback_data {
+-	jobject this;
+-	jobject listener;
+-	jmethodID listener_method;
+-	jmethodID getText;
+-};
++JNIEXPORT void JNICALL Java_android_widget_EditText_native_1addTextChangedListener(JNIEnv *env, jobject this, jlong widget_ptr, jobject listener)
++{
++	if (!listener)
++		return;
++	struct edittext_state *state = get_state(GTK_TEXT(_PTR(widget_ptr)));
++	if (!state)
++		return;
++	state->text_watchers = g_list_append(state->text_watchers, _REF(listener));
++}
+ 
+-static void changed_cb(GtkEditable *self, jobject listener)
++JNIEXPORT void JNICALL Java_android_widget_EditText_native_1removeTextChangedListener(JNIEnv *env, jobject this, jlong widget_ptr, jobject listener)
+ {
+-	JNIEnv *env = get_jni_env();
++	if (!listener)
++		return;
++	struct edittext_state *state = get_state(GTK_TEXT(_PTR(widget_ptr)));
++	if (!state)
++		return;
++	for (GList *l = state->text_watchers; l != NULL; l = l->next) {
++		if ((*env)->IsSameObject(env, l->data, listener)) {
++			_UNREF(l->data);
++			state->text_watchers = g_list_delete_link(state->text_watchers, l);
++			break;
++		}
++	}
++}
+ 
+-	const char *text = gtk_editable_get_text(self);
+-	jclass spannable_string_builder = (*env)->FindClass(env, "android/text/SpannableStringBuilder");
+-	jmethodID spannable_string_builder_constructor = _METHOD(spannable_string_builder, "<init>", "(Ljava/lang/CharSequence;)V");
+-	jobject text_obj = (*env)->NewObject(env, spannable_string_builder, spannable_string_builder_constructor, _JSTRING(text));
+-	jmethodID onTextChanged = _METHOD(_CLASS(listener), "onTextChanged", "(Ljava/lang/CharSequence;III)V");
+-	(*env)->CallVoidMethod(env, listener, onTextChanged, text_obj, 0, 0, strlen(text));
+-	if ((*env)->ExceptionCheck(env))
+-		atl_report_exception(env);
+-	jmethodID listener_method = _METHOD(_CLASS(listener), "afterTextChanged", "(Landroid/text/Editable;)V");
+-	(*env)->CallVoidMethod(env, listener, listener_method, text_obj);
+-	if ((*env)->ExceptionCheck(env))
+-		atl_report_exception(env);
++JNIEXPORT void JNICALL Java_android_widget_EditText_native_1setOnEditorActionListener(JNIEnv *env, jobject this, jlong widget_ptr, jobject listener)
++{
++	struct edittext_state *state = get_state(GTK_TEXT(_PTR(widget_ptr)));
++	if (!state)
++		return;
++	if (state->editor_action_listener) {
++		_UNREF(state->editor_action_listener);
++		state->editor_action_listener = NULL;
++		state->editor_action_method = NULL;
++	}
++	if (!listener)
++		return;
++	state->editor_action_listener = _REF(listener);
++	state->editor_action_method = _METHOD(_CLASS(listener), "onEditorAction", "(Landroid/widget/TextView;ILandroid/view/KeyEvent;)Z");
+ }
+ 
+-JNIEXPORT void JNICALL Java_android_widget_EditText_native_1addTextChangedListener(JNIEnv *env, jobject this, jlong widget_ptr, jobject listener)
++JNIEXPORT void JNICALL Java_android_widget_EditText_native_1setText(JNIEnv *env, jobject this, jlong widget_ptr, jstring text_jstr)
+ {
+ 	GtkText *gtk_text = GTK_TEXT(_PTR(widget_ptr));
+-	listener = _REF(listener);
++	const char *text = text_jstr ? (*env)->GetStringUTFChars(env, text_jstr, NULL) : NULL;
++	gtk_entry_buffer_set_text(gtk_text_get_buffer(gtk_text), text ? text : "", -1);
++	if (text)
++		(*env)->ReleaseStringUTFChars(env, text_jstr, text);
++}
+ 
+-	GList *listeners = g_object_get_data(G_OBJECT(gtk_text), "text_changed_listeners");
+-	listeners = g_list_append(listeners, listener);
+-	g_object_set_data(G_OBJECT(gtk_text), "text_changed_listeners", listeners);
+-	g_signal_connect(GTK_EDITABLE(gtk_text), "changed", G_CALLBACK(changed_cb), listener);
++JNIEXPORT void JNICALL Java_android_widget_EditText_native_1setHint(JNIEnv *env, jobject this, jlong widget_ptr, jstring text_jstr)
++{
++	const char *text = text_jstr ? (*env)->GetStringUTFChars(env, text_jstr, NULL) : NULL;
++	gtk_text_set_placeholder_text(GTK_TEXT(_PTR(widget_ptr)), text ? text : "");
++	if (text)
++		(*env)->ReleaseStringUTFChars(env, text_jstr, text);
+ }
+ 
+-JNIEXPORT void JNICALL Java_android_widget_EditText_native_1removeTextChangedListener(JNIEnv *env, jobject this, jlong widget_ptr, jobject listener)
++JNIEXPORT jstring JNICALL Java_android_widget_EditText_native_1getHint(JNIEnv *env, jobject this, jlong widget_ptr)
+ {
+ 	GtkText *gtk_text = GTK_TEXT(_PTR(widget_ptr));
++	const char *text = gtk_text_get_placeholder_text(gtk_text);
++	return _JSTRING(text);
++}
+ 
+-	GList *listeners = g_object_get_data(G_OBJECT(gtk_text), "text_changed_listeners");
+-	GList *l;
+-	for (l = listeners; l != NULL; l = l->next) {
+-		if ((*env)->IsSameObject(env, l->data, listener)) {
+-			g_signal_handlers_disconnect_by_func(GTK_EDITABLE(gtk_text), changed_cb, l->data);
+-			_UNREF(l->data);
+-			listeners = g_list_delete_link(listeners, l);
+-			break;
+-		}
+-	}
+-	g_object_set_data(G_OBJECT(gtk_text), "text_changed_listeners", listeners);
++JNIEXPORT jint JNICALL Java_android_widget_EditText_native_1getSelectionStart(JNIEnv *env, jobject this, jlong widget_ptr)
++{
++	int sel_start = 0;
++	get_selection_utf16(GTK_TEXT(_PTR(widget_ptr)), &sel_start, NULL);
++	return sel_start;
+ }
+ 
+-#define IME_ACTION_SEARCH 3
+-#define KEYCODE_ENTER     66
++JNIEXPORT jint JNICALL Java_android_widget_EditText_native_1getSelectionEnd(JNIEnv *env, jobject this, jlong widget_ptr)
++{
++	int sel_end = 0;
++	get_selection_utf16(GTK_TEXT(_PTR(widget_ptr)), NULL, &sel_end);
++	return sel_end;
++}
+ 
+-static void on_activate(GtkText *gtk_text, struct changed_callback_data *d)
++JNIEXPORT void JNICALL Java_android_widget_EditText_native_1setSelection(JNIEnv *env, jobject this, jlong widget_ptr, jint start, jint stop)
+ {
+-	JNIEnv *env = get_jni_env();
++	GtkText *gtk_text = GTK_TEXT(_PTR(widget_ptr));
++	const char *text = gtk_entry_buffer_get_text(gtk_text_get_buffer(gtk_text));
++	int cp_start = atl_utf16_to_utf8_cp(text, start);
++	int cp_stop = atl_utf16_to_utf8_cp(text, stop);
++	if (cp_start == cp_stop)
++		gtk_editable_set_position(GTK_EDITABLE(gtk_text), cp_start);
++	else
++		gtk_editable_select_region(GTK_EDITABLE(gtk_text), cp_start, cp_stop);
++}
+ 
+-	jobject key_event = (*env)->NewObject(env, handle_cache.key_event.class, handle_cache.key_event.constructor, (jlong)0, (jlong)0, IME_ACTION_SEARCH, KEYCODE_ENTER, 0, 0, 0, 0, 0, 0x101 /* SOURCE_KEYBOARD */);
+-	(*env)->CallBooleanMethod(env, d->listener, d->listener_method, d->this, 0, key_event);
+-	if ((*env)->ExceptionCheck(env))
+-		atl_report_exception(env);
++JNIEXPORT void JNICALL Java_android_widget_EditText_native_1selectAll(JNIEnv *env, jobject this, jlong widget_ptr)
++{
++	gtk_editable_select_region(GTK_EDITABLE(_PTR(widget_ptr)), 0, -1);
+ }
+ 
+-JNIEXPORT void JNICALL Java_android_widget_EditText_native_1setOnEditorActionListener(JNIEnv *env, jobject this, jlong widget_ptr, jobject listener)
++JNIEXPORT void JNICALL Java_android_widget_EditText_native_1setInputType(JNIEnv *env, jobject this, jlong widget_ptr, jint type)
+ {
+ 	GtkText *gtk_text = GTK_TEXT(_PTR(widget_ptr));
++	struct edittext_state *state = get_state(gtk_text);
++	if (state)
++		state->input_type = type;
++	gtk_text_set_visibility(gtk_text, !atl_input_type_is_password(type));
++}
+ 
+-	if (!listener)
+-		return;
++JNIEXPORT void JNICALL Java_android_widget_EditText_native_1setImeOptions(JNIEnv *env, jobject this, jlong widget_ptr, jint ime_options)
++{
++	struct edittext_state *state = get_state(GTK_TEXT(_PTR(widget_ptr)));
++	if (state)
++		state->ime_options = ime_options;
++}
++
++#pragma GCC diagnostic push
++#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
++JNIEXPORT void JNICALL Java_android_widget_EditText_native_1setTextSize(JNIEnv *env, jobject this, jlong widget_ptr, jfloat size_px)
++{
++	GtkWidget *widget = GTK_WIDGET(_PTR(widget_ptr));
++	GtkStyleContext *style_context = gtk_widget_get_style_context(widget);
++	GtkCssProvider *old_provider = g_object_get_data(G_OBJECT(widget), "font_size_style_provider");
++	if (old_provider)
++		gtk_style_context_remove_provider(style_context, GTK_STYLE_PROVIDER(old_provider));
+ 
+-	struct changed_callback_data *callback_data = malloc(sizeof(struct changed_callback_data));
+-	callback_data->this = _WEAK_REF(this);
+-	callback_data->listener = _REF(listener);
+-	callback_data->listener_method = _METHOD(_CLASS(listener), "onEditorAction", "(Landroid/widget/TextView;ILandroid/view/KeyEvent;)Z");
++	char num_buf[G_ASCII_DTOSTR_BUF_SIZE];
++	g_ascii_formatd(num_buf, sizeof(num_buf), "%.2f", (double)size_px);
++	char *css_string = g_strdup_printf("* { font-size: %spx; }", num_buf);
++	GtkCssProvider *css_provider = gtk_css_provider_new();
++	gtk_css_provider_load_from_string(css_provider, css_string);
++	g_free(css_string);
+ 
+-	g_signal_handlers_disconnect_matched(gtk_text, G_SIGNAL_MATCH_FUNC, 0, 0, NULL, on_activate, NULL);
+-	g_signal_connect(gtk_text, "activate", G_CALLBACK(on_activate), callback_data);
++	gtk_style_context_add_provider(style_context, GTK_STYLE_PROVIDER(css_provider), GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
++	g_object_set_data_full(G_OBJECT(widget), "font_size_style_provider", css_provider, g_object_unref);
+ }
+ 
+-JNIEXPORT void JNICALL Java_android_widget_EditText_native_1setText(JNIEnv *env, jobject this, jlong widget_ptr, jstring text_jstr)
++JNIEXPORT void JNICALL Java_android_widget_EditText_native_1setCursorVisible(JNIEnv *env, jobject this, jlong widget_ptr, jboolean visible)
++{
++	GtkWidget *widget = GTK_WIDGET(_PTR(widget_ptr));
++	GtkStyleContext *style_context = gtk_widget_get_style_context(widget);
++	GtkCssProvider *old_provider = g_object_get_data(G_OBJECT(widget), "cursor_visible_style_provider");
++	if (old_provider) {
++		gtk_style_context_remove_provider(style_context, GTK_STYLE_PROVIDER(old_provider));
++		g_object_set_data(G_OBJECT(widget), "cursor_visible_style_provider", NULL);
++	}
++	if (!visible) {
++		GtkCssProvider *css_provider = gtk_css_provider_new();
++		gtk_css_provider_load_from_string(css_provider, "* { caret-color: transparent; }");
++		gtk_style_context_add_provider(style_context, GTK_STYLE_PROVIDER(css_provider), GTK_STYLE_PROVIDER_PRIORITY_APPLICATION + 1);
++		g_object_set_data_full(G_OBJECT(widget), "cursor_visible_style_provider", css_provider, g_object_unref);
++	}
++}
++#pragma GCC diagnostic pop
++
++JNIEXPORT void JNICALL Java_android_widget_EditText_native_1setGravity(JNIEnv *env, jobject this, jlong widget_ptr, jint gravity)
+ {
+-	const char *gtk_text = (*env)->GetStringUTFChars(env, text_jstr, NULL);
+-	jsize length = (*env)->GetStringUTFLength(env, text_jstr);
+-	gtk_entry_buffer_set_text(gtk_text_get_buffer(GTK_TEXT(_PTR(widget_ptr))), gtk_text, length);
+-	(*env)->ReleaseStringUTFChars(env, text_jstr, gtk_text);
++	gtk_editable_set_alignment(GTK_EDITABLE(_PTR(widget_ptr)), atl_gravity_to_xalign(gravity));
+ }
+ 
+-JNIEXPORT void JNICALL Java_android_widget_EditText_native_1setHint(JNIEnv *env, jobject this, jlong widget_ptr, jstring text_jstr)
++JNIEXPORT void JNICALL Java_android_widget_EditText_native_1setMaxLength(JNIEnv *env, jobject this, jlong widget_ptr, jint max_length)
+ {
+-	const char *text = (*env)->GetStringUTFChars(env, text_jstr, NULL);
+-	gtk_text_set_placeholder_text(GTK_TEXT(_PTR(widget_ptr)), text);
+-	(*env)->ReleaseStringUTFChars(env, text_jstr, text);
++	if (max_length < 0)
++		max_length = 0;
++	else if (max_length > 65535)
++		max_length = 65535;
++	gtk_text_set_max_length(GTK_TEXT(_PTR(widget_ptr)), max_length);
+ }
+ 
+-JNIEXPORT jstring JNICALL Java_android_widget_EditText_native_1getHint(JNIEnv *env, jobject this, jlong widget_ptr)
++JNIEXPORT void JNICALL Java_android_widget_EditText_native_1setSelectAllOnFocus(JNIEnv *env, jobject this, jlong widget_ptr, jboolean select_all)
+ {
+-	GtkText *gtk_text = GTK_TEXT(_PTR(widget_ptr));
+-	const char *text = gtk_text_get_placeholder_text(gtk_text);
+-	return _JSTRING(text);
++	struct edittext_state *state = get_state(GTK_TEXT(_PTR(widget_ptr)));
++	if (state)
++		state->select_all_on_focus = select_all ? TRUE : FALSE;
+ }
+diff --git a/src/api-impl-jni/widgets/android_widget_TextView.c b/src/api-impl-jni/widgets/android_widget_TextView.c
+index e59b652..0281bf8 100644
+--- a/src/api-impl-jni/widgets/android_widget_TextView.c
++++ b/src/api-impl-jni/widgets/android_widget_TextView.c
+@@ -63,7 +63,9 @@ JNIEXPORT void JNICALL Java_android_widget_TextView_native_1setTextColor(JNIEnv
+ 
+ 	GtkCssProvider *css_provider = gtk_css_provider_new();
+ 
+-	char *css_string = g_markup_printf_escaped("* { color: #%06x%02x; }", color & 0xFFFFFF, (color >> 24) & 0xFF);
++	char *css_string = g_markup_printf_escaped("* { color: #%06x%02x; caret-color: #%06x%02x; }",
++	                                           color & 0xFFFFFF, (color >> 24) & 0xFF,
++	                                           color & 0xFFFFFF, (color >> 24) & 0xFF);
+ 	gtk_css_provider_load_from_string(css_provider, css_string);
+ 	g_free(css_string);
+ 
+diff --git a/src/api-impl-jni/widgets/edittext_logic.h b/src/api-impl-jni/widgets/edittext_logic.h
+new file mode 100644
+index 0000000..36455a8
+--- /dev/null
++++ b/src/api-impl-jni/widgets/edittext_logic.h
+@@ -0,0 +1,198 @@
++#ifndef EDITTEXT_LOGIC_H
++#define EDITTEXT_LOGIC_H
++
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++
++#define ATL_TYPE_MASK_CLASS                      0x0000000f
++#define ATL_TYPE_MASK_VARIATION                  0x00000ff0
++#define ATL_TYPE_MASK_FLAGS                      0x00fff000
++
++#define ATL_TYPE_CLASS_TEXT                      0x00000001
++#define ATL_TYPE_CLASS_NUMBER                    0x00000002
++
++#define ATL_TYPE_TEXT_VARIATION_PASSWORD         0x00000080
++#define ATL_TYPE_TEXT_VARIATION_VISIBLE_PASSWORD 0x00000090
++#define ATL_TYPE_TEXT_VARIATION_WEB_PASSWORD     0x000000e0
++#define ATL_TYPE_NUMBER_VARIATION_PASSWORD       0x00000010
++
++#define ATL_TYPE_TEXT_FLAG_MULTI_LINE            0x00020000
++
++#define ATL_GRAVITY_HORIZONTAL_MASK              0x00000007
++#define ATL_GRAVITY_LEFT                         0x00000003
++#define ATL_GRAVITY_RIGHT                        0x00000005
++#define ATL_GRAVITY_CENTER_HORIZONTAL            0x00000001
++
++/* GtkEditable indexes text by UTF-8 codepoints while Android EditText/TextWatcher
++ * use Java UTF-16 code units, so supplementary characters (emoji) differ by 1 vs 2. */
++static inline uint32_t atl_utf8_next_cp(const char **p)
++{
++	const unsigned char *s = (const unsigned char *)(*p);
++	unsigned char c = s[0];
++	if (c < 0x80) {
++		*p += 1;
++		return c;
++	}
++	if ((c & 0xe0) == 0xc0 && (s[1] & 0xc0) == 0x80) {
++		uint32_t cp = ((uint32_t)(c & 0x1f) << 6) | (s[1] & 0x3f);
++		if (cp >= 0x80) {
++			*p += 2;
++			return cp;
++		}
++	} else if ((c & 0xf0) == 0xe0 && (s[1] & 0xc0) == 0x80 && (s[2] & 0xc0) == 0x80) {
++		uint32_t cp = ((uint32_t)(c & 0x0f) << 12) | ((uint32_t)(s[1] & 0x3f) << 6) | (s[2] & 0x3f);
++		if (cp >= 0x800) {
++			*p += 3;
++			return cp;
++		}
++	} else if ((c & 0xf8) == 0xf0 && (s[1] & 0xc0) == 0x80 && (s[2] & 0xc0) == 0x80 && (s[3] & 0xc0) == 0x80) {
++		uint32_t cp = ((uint32_t)(c & 0x07) << 18) | ((uint32_t)(s[1] & 0x3f) << 12) |
++		              ((uint32_t)(s[2] & 0x3f) << 6) | (s[3] & 0x3f);
++		if (cp >= 0x10000 && cp <= 0x10ffff) {
++			*p += 4;
++			return cp;
++		}
++	}
++	*p += 1;
++	return 0xfffd;
++}
++
++static inline int atl_utf8_cp_to_utf16(const char *utf8, int cp_index)
++{
++	if (!utf8 || cp_index <= 0)
++		return 0;
++	int cp = 0;
++	int utf16 = 0;
++	const char *p = utf8;
++	while (*p && cp < cp_index) {
++		uint32_t codepoint = atl_utf8_next_cp(&p);
++		utf16 += (codepoint >= 0x10000) ? 2 : 1;
++		cp++;
++	}
++	return utf16;
++}
++
++static inline int atl_utf16_to_utf8_cp(const char *utf8, int utf16_index)
++{
++	if (!utf8 || utf16_index <= 0)
++		return 0;
++	int cp = 0;
++	int utf16 = 0;
++	const char *p = utf8;
++	while (*p && utf16 < utf16_index) {
++		uint32_t codepoint = atl_utf8_next_cp(&p);
++		int units = (codepoint >= 0x10000) ? 2 : 1;
++		if (utf16 + units > utf16_index)
++			break;
++		utf16 += units;
++		cp++;
++	}
++	return cp;
++}
++
++static inline int atl_utf8_to_utf16_len(const char *utf8)
++{
++	if (!utf8)
++		return 0;
++	int utf16 = 0;
++	const char *p = utf8;
++	while (*p) {
++		uint32_t codepoint = atl_utf8_next_cp(&p);
++		utf16 += (codepoint >= 0x10000) ? 2 : 1;
++	}
++	return utf16;
++}
++
++static inline void atl_text_diff_utf16(const char *old_utf8, const char *new_utf8, int *out_start, int *out_before, int *out_count)
++{
++	if (!old_utf8)
++		old_utf8 = "";
++	if (!new_utf8)
++		new_utf8 = "";
++
++	const char *op = old_utf8;
++	const char *np = new_utf8;
++	int prefix_utf16 = 0;
++	while (*op && *np) {
++		const char *op_next = op;
++		const char *np_next = np;
++		uint32_t ocp = atl_utf8_next_cp(&op_next);
++		uint32_t ncp = atl_utf8_next_cp(&np_next);
++		if (ocp != ncp)
++			break;
++		prefix_utf16 += (ocp >= 0x10000) ? 2 : 1;
++		op = op_next;
++		np = np_next;
++	}
++
++	const char *o_end = op;
++	while (*o_end)
++		o_end++;
++	const char *n_end = np;
++	while (*n_end)
++		n_end++;
++
++	const char *os = o_end;
++	const char *ns = n_end;
++	while (os > op && ns > np && os[-1] == ns[-1]) {
++		os--;
++		ns--;
++	}
++	/* Snap suffix back to a UTF-8 lead byte when distinct codepoints share trailing bytes. */
++	while (os < o_end && ((unsigned char)*os & 0xc0) == 0x80) {
++		os++;
++		ns++;
++	}
++
++	int before_utf16 = 0;
++	const char *p = op;
++	while (p < os) {
++		uint32_t cp = atl_utf8_next_cp(&p);
++		before_utf16 += (cp >= 0x10000) ? 2 : 1;
++	}
++	int count_utf16 = 0;
++	p = np;
++	while (p < ns) {
++		uint32_t cp = atl_utf8_next_cp(&p);
++		count_utf16 += (cp >= 0x10000) ? 2 : 1;
++	}
++
++	if (out_start)
++		*out_start = prefix_utf16;
++	if (out_before)
++		*out_before = before_utf16;
++	if (out_count)
++		*out_count = count_utf16;
++}
++
++static inline bool atl_input_type_is_password(int input_type)
++{
++	int cls = input_type & ATL_TYPE_MASK_CLASS;
++	int var = input_type & ATL_TYPE_MASK_VARIATION;
++	if (cls == ATL_TYPE_CLASS_TEXT)
++		return var == ATL_TYPE_TEXT_VARIATION_PASSWORD || var == ATL_TYPE_TEXT_VARIATION_WEB_PASSWORD;
++	if (cls == ATL_TYPE_CLASS_NUMBER)
++		return var == ATL_TYPE_NUMBER_VARIATION_PASSWORD;
++	return false;
++}
++
++static inline bool atl_input_type_is_multiline(int input_type)
++{
++	return (input_type & ATL_TYPE_TEXT_FLAG_MULTI_LINE) != 0;
++}
++
++static inline float atl_gravity_to_xalign(int gravity)
++{
++	switch (gravity & ATL_GRAVITY_HORIZONTAL_MASK) {
++		case ATL_GRAVITY_CENTER_HORIZONTAL:
++			return 0.5f;
++		case ATL_GRAVITY_RIGHT:
++			return 1.0f;
++		case ATL_GRAVITY_LEFT:
++		default:
++			return 0.0f;
++	}
++}
++
++#endif
+diff --git a/src/api-impl/android/text/InputFilter.java b/src/api-impl/android/text/InputFilter.java
+index 095ee32..ee00fc9 100644
+--- a/src/api-impl/android/text/InputFilter.java
++++ b/src/api-impl/android/text/InputFilter.java
+@@ -5,11 +5,32 @@ public interface InputFilter {
+ 	public CharSequence filter(CharSequence source, int start, int end, Spanned dest, int dstart, int dend);
+ 
+ 	public static class LengthFilter extends Object implements InputFilter {
++		private final int mMax;
++
+ 		public LengthFilter(int max) {
++			mMax = max;
++		}
++
++		public int getMax() {
++			return mMax;
+ 		}
+ 
+ 		public CharSequence filter(CharSequence source, int start, int end, Spanned dest, int dstart, int dend) {
+-			return "";
++			int keep = mMax - (dest.length() - (dend - dstart));
++			if (keep <= 0) {
++				return "";
++			} else if (keep >= end - start) {
++				return null; // keep original
++			} else {
++				keep += start;
++				if (Character.isHighSurrogate(source.charAt(keep - 1))) {
++					--keep;
++					if (keep == start) {
++						return "";
++					}
++				}
++				return source.subSequence(start, keep);
++			}
+ 		}
+ 	}
+ }
+diff --git a/src/api-impl/android/view/View.java b/src/api-impl/android/view/View.java
+index c15597a..3cc4185 100644
+--- a/src/api-impl/android/view/View.java
++++ b/src/api-impl/android/view/View.java
+@@ -1244,9 +1244,10 @@ public class View implements Drawable.Callback {
+ 			bottomMargin = ((ViewGroup.MarginLayoutParams)params).bottomMargin;
+ 		}
+ 
+-		native_setLayoutParams(widget, params.width, params.height, gravity, params.weight, leftMargin, topMargin, rightMargin, bottomMargin);
+-
+ 		layout_params = params;
++		if (widget != 0)
++			native_setLayoutParams(widget, params.width, params.height, gravity, params.weight, leftMargin, topMargin, rightMargin, bottomMargin);
++		requestLayout();
+ 	}
+ 
+ 	public ViewGroup.LayoutParams getLayoutParams() {
+@@ -1355,7 +1356,8 @@ public class View implements Drawable.Callback {
+ 	}
+ 	public boolean requestFocus(int direction, Rect previouslyFocusedRect) {
+ 		if (atl_enabled && atl_focusable && visibility == VISIBLE) {
+-			nativeRequestFocus(widget, direction);
++			if (widget != 0)
++				nativeRequestFocus(widget, direction);
+ 			return true;
+ 		}
+ 		return false;
+@@ -1834,14 +1836,11 @@ public class View implements Drawable.Callback {
+ 	}
+ 
+ 	public void requestLayout() {
+-		native_requestLayout(widget);
+-		View view = this;
+-		while (!view.layoutRequested) {
+-			view.layoutRequested = true;
+-			if (view.parent instanceof View)
+-				view = (View)view.parent;
+-			else
+-				break;
++		layoutRequested = true;
++		if (widget != 0)
++			native_requestLayout(widget);
++		if (parent instanceof View && !((View)parent).isLayoutRequested()) {
++			((View)parent).requestLayout();
+ 		}
+ 	};
+ 
+@@ -1951,13 +1950,13 @@ public class View implements Drawable.Callback {
+ 	public void bringToFront() {}
+ 
+ 	public boolean isEnabled() { return atl_enabled; }
+-	public boolean hasFocus() { return false; }
++	public boolean hasFocus() { return isFocused(); }
+ 	public boolean isLayoutRequested() { return layoutRequested; }
+ 	public int getBaseline() { return -1; }
+ 	public boolean hasFocusable() { return false; }
+ 	private static native boolean nativeIsFocused(long widget);
+ 	public boolean isFocused() {
+-		return nativeIsFocused(widget);
++		return widget != 0 && nativeIsFocused(widget);
+ 	}
+ 
+ 	public void clearAnimation() {}
+@@ -2085,7 +2084,12 @@ public class View implements Drawable.Callback {
+ 		};
+ 	}
+ 
+-	public void clearFocus() {}
++	private native void nativeClearFocus(long widget);
++
++	public void clearFocus() {
++		if (widget != 0)
++			nativeClearFocus(widget);
++	}
+ 
+ 	public static View inflate(Context context, int resource, ViewGroup root) {
+ 		LayoutInflater factory = LayoutInflater.from(context);
+diff --git a/src/api-impl/android/widget/EditText.java b/src/api-impl/android/widget/EditText.java
+index af5fea1..7c3f941 100644
+--- a/src/api-impl/android/widget/EditText.java
++++ b/src/api-impl/android/widget/EditText.java
+@@ -3,9 +3,12 @@ package android.widget;
+ import android.content.Context;
+ import android.graphics.drawable.Drawable;
+ import android.text.Editable;
++import android.text.InputFilter;
+ import android.text.SpannableStringBuilder;
+ import android.text.TextWatcher;
+ import android.util.AttributeSet;
++import android.util.DisplayMetrics;
++import android.util.TypedValue;
+ 
+ public class EditText extends TextView {
+ 	public EditText(Context context) {
+@@ -29,35 +32,127 @@ public class EditText extends TextView {
+ 	protected native void native_setText(long widget, String text);
+ 	protected native void native_setHint(long widget, CharSequence s);
+ 	protected native CharSequence native_getHint(long widget); // gtk_entry_set_placeholder_text
++	protected native int native_getSelectionStart(long widget);
++	protected native int native_getSelectionEnd(long widget);
++	protected native void native_setSelection(long widget, int start, int stop);
++	protected native void native_selectAll(long widget);
++	protected native void native_setInputType(long widget, int type);
++	protected native void native_setImeOptions(long widget, int imeOptions);
++	protected native void native_setTextSize(long widget, float sizePx);
++	protected native void native_setGravity(long widget, int gravity);
++	protected native void native_setMaxLength(long widget, int maxLength);
++	protected native void native_setSelectAllOnFocus(long widget, boolean selectAll);
++	protected native void native_setCursorVisible(long widget, boolean visible);
+ 
+ 	public Editable getText() {
+-		return new SpannableStringBuilder(native_getText(widget));
++		return new SpannableStringBuilder(widget != 0 ? native_getText(widget) : "");
+ 	}
+ 
+ 	public Editable getEditableText() {
+-		return new SpannableStringBuilder(native_getText(widget));
++		return new SpannableStringBuilder(widget != 0 ? native_getText(widget) : "");
+ 	}
+ 
+ 	@Override
+ 	public void setText(CharSequence text) {
+-		native_setText(widget, text == null ? "" : text.toString());
++		if (widget != 0)
++			native_setText(widget, text == null ? "" : text.toString());
+ 	}
++
++	@Override
++	public void setText(CharSequence text, BufferType type) {
++		if (widget != 0)
++			native_setText(widget, text == null ? "" : text.toString());
++	}
++
++	@Override
++	public void setTextSize(int unit, float size) {
++		android.content.res.Resources res = getContext() != null ? getResources() : null;
++		DisplayMetrics dm = res != null ? res.getDisplayMetrics() : null;
++		float px = dm != null ? TypedValue.applyDimension(unit, size, dm) : size;
++		textSizePx = px;
++		if (widget != 0 && px > 0.f)
++			native_setTextSize(widget, px);
++	}
++
++	@Override
++	public void setTextSize(float size) {
++		setTextSize(TypedValue.COMPLEX_UNIT_SP, size);
++	}
++
++	@Override
++	public void setInputType(int type) {
++		super.setInputType(type);
++		if (widget != 0)
++			native_setInputType(widget, type);
++	}
++
++	@Override
++	public void setRawInputType(int type) {
++		super.setRawInputType(type);
++		if (widget != 0)
++			native_setInputType(widget, type);
++	}
++
++	@Override
++	public void setImeOptions(int imeOptions) {
++		super.setImeOptions(imeOptions);
++		if (widget != 0)
++			native_setImeOptions(widget, imeOptions);
++	}
++
++	@Override
++	public void setGravity(int gravity) {
++		super.setGravity(gravity);
++		if (widget != 0)
++			native_setGravity(widget, gravity);
++	}
++
+ 	@Override
+-	public void setTextSize(float size) {}
++	public void setFilters(InputFilter[] filters) {
++		super.setFilters(filters);
++		if (widget == 0)
++			return;
++		int maxLen = 0;
++		for (InputFilter f : this.filters) {
++			if (f instanceof InputFilter.LengthFilter) {
++				int m = ((InputFilter.LengthFilter)f).getMax();
++				if (m > 0 && (maxLen == 0 || m < maxLen))
++					maxLen = m;
++			}
++		}
++		native_setMaxLength(widget, maxLen);
++	}
++
++	@Override
++	public void setSelectAllOnFocus(boolean selectAllOnFocus) {
++		super.setSelectAllOnFocus(selectAllOnFocus);
++		if (widget != 0)
++			native_setSelectAllOnFocus(widget, selectAllOnFocus);
++	}
++
++	@Override
++	public void setCursorVisible(boolean visible) {
++		super.setCursorVisible(visible);
++		if (widget != 0)
++			native_setCursorVisible(widget, visible);
++	}
+ 
+ 	@Override
+ 	public void removeTextChangedListener(TextWatcher watcher) {
+-		native_removeTextChangedListener(widget, watcher);
++		if (widget != 0)
++			native_removeTextChangedListener(widget, watcher);
+ 	}
+ 
+ 	@Override
+ 	public void addTextChangedListener(TextWatcher watcher) {
+-		native_addTextChangedListener(widget, watcher);
++		if (widget != 0)
++			native_addTextChangedListener(widget, watcher);
+ 	}
+ 
+ 	@Override
+ 	public void setOnEditorActionListener(OnEditorActionListener l) {
+-		native_setOnEditorActionListener(widget, l);
++		if (widget != 0)
++			native_setOnEditorActionListener(widget, l);
+ 	}
+ 
+ 	@Override
+@@ -65,13 +160,49 @@ public class EditText extends TextView {
+ 
+ 	@Override
+ 	public void setHint(CharSequence s) {
+-		native_setHint(widget, s == null ? "" : s.toString());
++		if (widget != 0)
++			native_setHint(widget, s == null ? "" : s.toString());
+ 	}
+ 
+ 	@Override
+ 	public CharSequence getHint() {
+-		return native_getHint(widget);
++		return widget != 0 ? native_getHint(widget) : "";
++	}
++
++	@Override
++	public int getSelectionStart() {
++		return widget != 0 ? native_getSelectionStart(widget) : 0;
++	}
++
++	@Override
++	public int getSelectionEnd() {
++		return widget != 0 ? native_getSelectionEnd(widget) : 0;
+ 	}
+ 
+-	public void selectAll() {}
++	@Override
++	public boolean hasSelection() {
++		return getSelectionStart() != getSelectionEnd();
++	}
++
++	@Override
++	public void setSelection(int index) {
++		if (widget != 0)
++			native_setSelection(widget, index, index);
++	}
++
++	@Override
++	public void setSelection(int start, int stop) {
++		if (widget != 0)
++			native_setSelection(widget, start, stop);
++	}
++
++	public void extendSelection(int index) {
++		if (widget != 0)
++			native_setSelection(widget, getSelectionStart(), index);
++	}
++
++	public void selectAll() {
++		if (widget != 0)
++			native_selectAll(widget);
++	}
+ }
+diff --git a/src/api-impl/android/widget/TextView.java b/src/api-impl/android/widget/TextView.java
+index a9a1369..82dfce2 100644
+--- a/src/api-impl/android/widget/TextView.java
++++ b/src/api-impl/android/widget/TextView.java
+@@ -38,6 +38,12 @@ public class TextView extends View {
+ 	private int break_strategy = 0 /*BREAK_STRATEGY_SIMPLE*/;
+ 	private int hyphenation_frequency = 0 /*HYPHENATION_FREQUENCY_NONE*/;
+ 	private int gravity = Gravity.CENTER;
++	protected int inputType = 0;
++	protected int imeOptions = 0;
++	protected boolean selectAllOnFocus = false;
++	protected boolean cursorVisible = true;
++	protected float textSizePx = 14.0f;
++	protected InputFilter[] filters = new InputFilter[0];
+ 
+ 	public TextView(Context context, AttributeSet attrs) {
+ 		this(context, attrs, 0);
+@@ -129,7 +135,7 @@ public class TextView extends View {
+ 	}
+ 
+ 	public void append(CharSequence text, int start, int end) {
+-		setText(SpannableStringBuilder.valueOf(this.text).append(text, start, end));
++		setText(SpannableStringBuilder.valueOf(getText()).append(text, start, end));
+ 	}
+ 
+ 	private native final void native_set_markup(int bool);
+@@ -137,9 +143,14 @@ public class TextView extends View {
+ 	public native final void native_setText(String text);
+ 
+ 	public void setTextSize(int unit, float size) {
+-		if (unit != TypedValue.COMPLEX_UNIT_SP)
+-			System.out.println("setTextSize called with non-SP unit (" + unit + "), we don't currently handle that");
+-		setTextSize(size);
++		android.content.res.Resources res = getContext() != null ? getResources() : null;
++		android.util.DisplayMetrics dm = res != null ? res.getDisplayMetrics() : null;
++		float px = dm != null ? TypedValue.applyDimension(unit, size, dm) : size;
++		textSizePx = px;
++		if (widget != 0) {
++			float sp = (dm != null && dm.scaledDensity > 0.f) ? (px / dm.scaledDensity) : px;
++			setTextSize(sp);
++		}
+ 	}
+ 	public native void setTextSize(float size);
+ 
+@@ -176,10 +187,18 @@ public class TextView extends View {
+ 	public void setLineSpacing(float add, float mult) {}
+ 	public final void setLinksClickable(boolean whether) {}
+ 
+-	public void setInputType(int type) {}
+-	public void setFilters(InputFilter[] filters) {}
+-	public void setCursorVisible(boolean visible) {}
+-	public void setImeOptions(int imeOptions) {}
++	public void setInputType(int type) {
++		inputType = type;
++	}
++	public void setFilters(InputFilter[] filters) {
++		this.filters = filters != null ? filters : new InputFilter[0];
++	}
++	public void setCursorVisible(boolean visible) {
++		cursorVisible = visible;
++	}
++	public void setImeOptions(int imeOptions) {
++		this.imeOptions = imeOptions;
++	}
+ 
+ 	public final ColorStateList getTextColors() { return colors; }
+ 	public static ColorStateList getTextColors(Context context, TypedArray attrs) { return new ColorStateList(new int[][] {new int[0]}, new int[1]); }
+@@ -204,6 +223,8 @@ public class TextView extends View {
+ 	public void setSelection(int i) {}
+ 	public void setSelection(int i, int j) {}
+ 
++	protected void onSelectionChanged(int selStart, int selEnd) {}
++
+ 	public int getSelectionStart() {
+ 		return 0;
+ 	}
+@@ -223,7 +244,13 @@ public class TextView extends View {
+ 
+ 	public Typeface getTypeface() { return null; }
+ 
+-	public float getTextSize() { return 10; }
++	public float getTextSize() { return textSizePx; }
++
++	@Override
++	public void setGravity(int gravity) {
++		this.gravity = gravity;
++		super.setGravity(gravity);
++	}
+ 
+ 	public int getGravity() {
+ 		return gravity;
+@@ -275,11 +302,11 @@ public class TextView extends View {
+ 
+ 	public KeyListener getKeyListener() { return null; }
+ 
+-	public int getInputType() { return 0; }
++	public int getInputType() { return inputType; }
+ 
+ 	public final void setTransformationMethod(TransformationMethod method) {}
+ 
+-	public InputFilter[] getFilters() { return new InputFilter[0]; }
++	public InputFilter[] getFilters() { return filters; }
+ 
+ 	public int getMaxLines() { return -1; }
+ 
+@@ -381,7 +408,9 @@ public class TextView extends View {
+ 
+ 	public int getExtendedPaddingTop() { return 0; }
+ 
+-	public void setRawInputType(int type) {}
++	public void setRawInputType(int type) {
++		inputType = type;
++	}
+ 
+ 	public TextUtils.TruncateAt getEllipsize() { return null; }
+ 
+@@ -393,7 +422,9 @@ public class TextView extends View {
+ 
+ 	public void setMinLines(int lines) {}
+ 
+-	public void setSelectAllOnFocus(boolean selectAllOnFocus) {}
++	public void setSelectAllOnFocus(boolean selectAllOnFocus) {
++		this.selectAllOnFocus = selectAllOnFocus;
++	}
+ 
+ 	public int getCompoundDrawablePadding() { return 0; }
+ 
+@@ -457,7 +488,7 @@ public class TextView extends View {
+ 
+ 	public int getTotalPaddingBottom() { return 0; }
+ 
+-	public int getImeOptions() { return 0; }
++	public int getImeOptions() { return imeOptions; }
+ 
+ 	public void setShadowLayer(float radius, float dx, float dy, int color) {}
+ 

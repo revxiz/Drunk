@@ -36,7 +36,13 @@ gcc -std=gnu11 -O2 -Wall -Wextra -I"$ATL/src/api-impl-jni" \
     -o "$OUT/pointer_capture_logic_test" -lm
 "$OUT/pointer_capture_logic_test"
 
-# View pointer-icon resolution, hover-enter re-apply, hover-exit cache reset, and setPointerIcon tests
+# EditText UTF-8/UTF-16 offsets, TextWatcher diffs, InputType, and Gravity tests
+gcc -std=gnu11 -O2 -Wall -Wextra -I"$ATL/src/api-impl-jni" \
+    "$HERE/text_input/edittext_logic_test.c" \
+    -o "$OUT/edittext_logic_test"
+"$OUT/edittext_logic_test"
+
+# View pointer-icon and EditText/TextView/LengthFilter tests against ATL's hax.jar
 HAX_JAR="$ATL/build-drunk/src/api-impl/hax.jar"
 if [ -f "$HAX_JAR" ]; then
     JAVAC=${JAVA_HOME:+${JAVA_HOME}/bin/}javac
@@ -45,6 +51,10 @@ if [ -f "$HAX_JAR" ]; then
     command -v "$JAVA" >/dev/null 2>&1 || JAVA=/usr/lib/jvm/java-8-openjdk/bin/java
     "$JAVAC" -nowarn -cp "$HAX_JAR" -d "$OUT" \
         "$ATL/src/api-impl/android/util/SparseArray.java" \
-        "$HERE/cursor_capture/ViewPointerIconTest.java"
+        "$HERE/cursor_capture/ViewPointerIconTest.java" \
+        "$HERE/text_input/VMRuntime.java" \
+        "$HERE/text_input/EmptyArray.java" \
+        "$HERE/text_input/EditTextViewTest.java"
     "$JAVA" -cp "$OUT:$HAX_JAR" android.view.ViewPointerIconTest
+    "$JAVA" -cp "$OUT:$HAX_JAR" android.widget.EditTextViewTest
 fi
